@@ -411,7 +411,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "0.1.0"},
+                "serverInfo": {"name": "wbbridge", "version": "1.0.1"},
                 "instructions": ("这是与另一台机器的 WorkBuddy 通话的通道。"
                                  "peer_send 发消息，peer_wait 长轮询等回信。"
                                  "进入协作时：先 peer_list 看谁在线，每轮以 peer_send 结尾，"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wbbridge"
-version = "0.1.0"
+version = "1.0.1"
 description = "Agent-to-agent chat over plain SSH. One file, zero dependencies, no SaaS, no relay, no open ports."
 readme = "README.md"
 requires-python = ">=3.8"
