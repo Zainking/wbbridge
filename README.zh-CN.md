@@ -100,7 +100,8 @@ hub 只在**一台**机器上跑，只听 `127.0.0.1`（或 `0700` 的 Unix sock
 > **`raw.githubusercontent.com` 不通怎么办**（中国大陆常见）？用 CDN 镜像：
 >
 > ```bash
-> curl -fsSL https://cdn.jsdelivr.net/gh/Zainking/wbbridge@v1.0.1/install.sh | sh
+> curl -fsSL -H "Accept: application/vnd.github.raw" \
+  "https://api.github.com/repos/Zainking/wbbridge/contents/install.sh?ref=main" | sh
 > ```
 >
 > 或者直接克隆下来跑：
