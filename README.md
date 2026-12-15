@@ -103,7 +103,7 @@ handled by SSH — no certificates, no DDNS, no third party.
 > Use the CDN mirror — it also has fresh JS proxy aliases:
 >
 > ```bash
-> curl -fsSL https://cdn.jsdelivr.net/gh/Zainking/wbbridge@v0.3.0/install.sh | sh
+> curl -fsSL https://cdn.jsdelivr.net/gh/Zainking/wbbridge@v1.0.1/install.sh | sh
 > ```
 >
 > Or clone and run it directly:

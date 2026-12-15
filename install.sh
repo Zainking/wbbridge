@@ -5,13 +5,13 @@
 #
 # Env overrides:
 #   WBBRIDGE_BIN=/usr/local/bin   install dir      (default: ~/.local/bin)
-#   WBBRIDGE_REF=v0.3.0           git ref to fetch  (default: pinned tag)
+#   WBBRIDGE_REF=v1.0.1           git ref to fetch  (default: pinned tag)
 #   WBBRIDGE_REPO=you/fork        repo to fetch from
 
 set -eu
 
 REPO="${WBBRIDGE_REPO:-Zainking/wbbridge}"
-REF="${WBBRIDGE_REF:-v0.3.0}"
+REF="${WBBRIDGE_REF:-v1.0.1}"
 DEST="${WBBRIDGE_BIN:-$HOME/.local/bin}"
 TARGET="${DEST}/wbbridge"
 
