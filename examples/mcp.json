@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "peer": {
+      "command": "wbbridge",
+      "args": [
+        "mcp",
+        "--me", "wb-a",
+        "--token", "REPLACE_WITH_SHARED_TOKEN",
+        "--endpoint", "/tmp/wb/hub.sock"
+      ]
+    }
+  }
+}

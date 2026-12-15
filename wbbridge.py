@@ -1,0 +1,1482 @@
+#!/usr/bin/env python3
+"""wbbridge —— 用 SSH 在两台 WorkBuddy 之间建立 agent 对等通话。
+
+设计参照 youchat / agent-bridge，但去掉了它们依赖宿主 CLI 的部分：
+不需要 PTY 注入、不需要 channel 插件、不需要 resume 唤醒。
+唤醒由 agent 在自己轮次里调 peer_wait 长轮询完成 —— 这是 WorkBuddy 唯一真实的约束。
+
+零第三方依赖，只用 Python 3.8+ 标准库。
+
+用法（两台机器）：
+  # B 上（hub 所在机器）
+  python3 wbbridge.py hub --port 18764 --token <随机串>
+
+  # A 上（客户端机器）—— 把 B 的 hub 拉到本地
+  ssh -N -L 18764:127.0.0.1:18764 user@B的公网IP
+
+  # A 和 B 都往 WorkBuddy 的 MCP 配置里加：
+  { "mcpServers": { "peer": {
+      "command": "python3",
+      "args": ["/abs/path/wbbridge.py", "mcp", "--me", "wb-a", "--token", "..."]
+  }}}
+
+自检：
+  python3 wbbridge.py selftest
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+PROTO = 1
+DEFAULT_STATE = os.environ.get("WBBRIDGE_STATE", os.path.expanduser("~/.wbbridge"))
+
+
+# --------------------------------------------------------------------------
+# 工具函数
+# --------------------------------------------------------------------------
+def now_ts() -> float:
+    return time.time()
+
+
+def log(*a) -> None:
+    print(*a, file=sys.stderr, flush=True)
+
+
+def parse_endpoint(ep: str):
+    """'/path/x.sock' -> ('unix', path);  'host:port' -> ('tcp', (host, port))"""
+    if ep.startswith("/") or ep.startswith("unix:"):
+        return ("unix", ep[5:] if ep.startswith("unix:") else ep)
+    host, _, port = ep.rpartition(":")
+    return ("tcp", (host or "127.0.0.1", int(port)))
+
+
+def dial(ep: str, timeout: float = 10.0) -> socket.socket:
+    kind, addr = parse_endpoint(ep)
+    if kind == "unix":
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(addr)
+    else:
+        s = socket.create_connection(addr, timeout=timeout)
+    return s
+
+
+def sendline(fp, obj) -> None:
+    fp.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    fp.flush()
+
+
+# --------------------------------------------------------------------------
+# hub：单实例、只追加的消息日志 + 长轮询
+# --------------------------------------------------------------------------
+class Hub:
+    def __init__(self, state_dir: str, token: str):
+        self.dir = Path(state_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.dir / "messages.jsonl"
+        self.state_path = self.dir / "peers.json"
+        self.token = token
+        self.cv = threading.Condition()
+        self.msgs: list[dict] = []
+        self.cursor: dict[str, int] = {}
+        self.peers: dict[str, dict] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if self.log_path.exists():
+            with self.log_path.open(encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        self.msgs.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        if self.state_path.exists():
+            try:
+                st = json.loads(self.state_path.read_text(encoding="utf-8"))
+                self.cursor = {k: int(v) for k, v in st.get("cursor", {}).items()}
+            except Exception:
+                pass
+
+    def _persist_state(self) -> None:
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"cursor": self.cursor}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.state_path)
+
+    # -- 协议 ------------------------------------------------------------
+    def handle(self, req: dict, addr: str) -> dict:
+        if req.get("token") != self.token:
+            return {"ok": False, "error": "bad token"}
+        op = req.get("op")
+        me = req.get("me") or "anonymous"
+
+        if op == "hello":
+            with self.cv:
+                self.peers[me] = {"last_seen": now_ts(), "addr": addr}
+                self.cv.notify_all()
+                return {"ok": True, "proto": PROTO, "cursor": self.cursor.get(me, 0),
+                        "head": len(self.msgs), "peers": self._peer_list()}
+
+        if op == "send":
+            text = (req.get("text") or "").strip()
+            if not text:
+                return {"ok": False, "error": "empty text"}
+            with self.cv:
+                msg = {
+                    "seq": len(self.msgs) + 1,
+                    "ts": now_ts(),
+                    "from": me,
+                    "to": req.get("to") or "*",
+                    "kind": req.get("kind") or "chat",
+                    "text": text,
+                }
+                self.msgs.append(msg)
+                with self.log_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                self.cv.notify_all()
+                return {"ok": True, "seq": msg["seq"]}
+
+        if op == "recv":
+            mine = int(req.get("since") or self.cursor.get(me, 0))
+            timeout = min(float(req.get("timeout") or 0), 120.0)
+            deadline = now_ts() + timeout
+            with self.cv:
+                while True:
+                    batch = [m for m in self.msgs if m["seq"] > mine
+                             and m["to"] in (me, "*") and m["from"] != me]
+                    if batch:
+                        break
+                    left = deadline - now_ts()
+                    if left <= 0:
+                        return {"ok": True, "msgs": [], "cursor": mine, "peers": self._peer_list()}
+                    self.cv.wait(min(left, 5.0))
+                new_cursor = max(m["seq"] for m in batch)
+                self.cursor[me] = new_cursor
+                self._persist_state()
+                self.peers[me] = {"last_seen": now_ts(), "addr": addr}
+                return {"ok": True, "msgs": batch, "cursor": new_cursor,
+                        "peers": self._peer_list()}
+
+        if op == "history":
+            limit = min(int(req.get("limit") or 30), 200)
+            with self.cv:
+                return {"ok": True, "msgs": self.msgs[-limit:]}
+
+        if op == "peers":
+            with self.cv:
+                return {"ok": True, "peers": self._peer_list(), "head": len(self.msgs)}
+
+        return {"ok": False, "error": f"unknown op {op!r}"}
+
+    def _peer_list(self) -> dict:
+        t = now_ts()
+        return {k: {"idle_s": round(t - v["last_seen"], 1)} for k, v in self.peers.items()}
+
+
+def serve_hub(args) -> None:
+    hub = Hub(args.state, args.token)
+    ep = args.socket or f"{args.host}:{args.port}"
+
+    if args.socket:
+        d = os.path.dirname(args.socket) or "."
+        os.makedirs(d, exist_ok=True)
+        if os.path.exists(args.socket):
+            os.unlink(args.socket)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(args.socket)
+        os.chmod(args.socket, 0o700)
+        label = f"unix:{args.socket} (0700)"
+    else:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((args.host, args.port))
+        label = f"tcp://{args.host}:{args.port}"
+
+    srv.listen(64)
+    log(f"[hub] listening on {label}")
+    log(f"[hub] state: {hub.dir}  已载入 {len(hub.msgs)} 条历史")
+
+    def client_thread(conn: socket.socket, addr: str) -> None:
+        with conn, conn.makefile("rw", encoding="utf-8", newline="\n") as fp:
+            while True:
+                line = fp.readline()
+                if not line:
+                    return
+                try:
+                    req = json.loads(line)
+                except json.JSONDecodeError:
+                    sendline(fp, {"ok": False, "error": "bad json"})
+                    continue
+                try:
+                    resp = hub.handle(req, addr)
+                except Exception as e:  # 单请求出错不拖垮服务
+                    resp = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+                if req.get("op") != "recv" or not resp.get("msgs"):
+                    log(f"[hub] {req.get('me')} {req.get('op')} -> {resp.get('ok')}")
+                sendline(fp, resp)
+
+    while True:
+        conn, addr = srv.accept()
+        a = addr if isinstance(addr, str) else f"{addr[0]}:{addr[1]}"
+        threading.Thread(target=client_thread, args=(conn, a), daemon=True).start()
+
+
+# --------------------------------------------------------------------------
+# mcp 客户端：从 WorkBuddy 接 stdio JSON-RPC，转发到 hub
+# --------------------------------------------------------------------------
+TOOLS = [
+    {
+        "name": "peer_send",
+        "description": ("给另一台机器上的 WorkBuddy 发一条消息。to 用对端在 hello 时注册的名字，"
+                        "或 \"*\" 广播给所有 peer。kind: chat(讨论) / task(派活) / ack(确认) / notice(通报)。"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string", "description": "对端名字，或 * 表示广播"},
+                "text": {"type": "string"},
+                "kind": {"type": "string", "enum": ["chat", "task", "ack", "notice"], "default": "chat"},
+            },
+            "required": ["to", "text"],
+        },
+    },
+    {
+        "name": "peer_wait",
+        "description": ("轮询等待新消息，最多阻塞 timeout_s 秒（默认 30，上限 120）。"
+                        "收到就立即返回；没收到就空列表返回。对话循环里每轮末尾调它。"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"timeout_s": {"type": "number", "default": 30}},
+        },
+    },
+    {
+        "name": "peer_inbox",
+        "description": "读最近的历史消息（不推进游标，纯只读，用于补上下文）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"limit": {"type": "integer", "default": 20}},
+        },
+    },
+    {
+        "name": "peer_list",
+        "description": "列出当前在线的 peer 以及它们空闲了多少秒。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+class Bridge:
+    def __init__(self, endpoint: str, token: str, me: str):
+        self.endpoint, self.token, self.me = endpoint, token, me
+        self.sock = None
+        self.fp = None
+        self.cursor = 0
+        self._lk = threading.Lock()
+
+    def _connect(self) -> None:
+        self.sock = dial(self.endpoint, timeout=10)
+        self.fp = self.sock.makefile("rw", encoding="utf-8", newline="\n")
+        r = self._raw({"op": "hello", "token": self.token, "me": self.me})
+        if not r.get("ok"):
+            raise RuntimeError(f"hub 拒绝连接: {r.get('error')}")
+        self.cursor = int(r.get("cursor") or 0)
+        log(f"[bridge] connected as {self.me!r}, resume cursor={self.cursor}")
+
+    def _raw(self, req: dict) -> dict:
+        sendline(self.fp, req)
+        line = self.fp.readline()
+        if not line:
+            raise ConnectionError("hub 断开")
+        return json.loads(line)
+
+    def call(self, req: dict, timeout: float = 15.0) -> dict:
+        with self._lk:
+            if self.fp is None:
+                self._connect()
+            self.sock.settimeout(timeout + 10)
+            try:
+                return self._raw(req)
+            except (OSError, ConnectionError):
+                self.close()
+                self._connect()
+                return self._raw(req)
+
+    def connect(self) -> None:
+        """统一接口：socket 传输是懒连接，这里只保证 hello 已经发过。"""
+        if self.fp is None:
+            self._connect()
+
+    def close(self) -> None:
+        try:
+            if self.fp:
+                self.fp.close()
+            if self.sock:
+                self.sock.close()
+        except Exception:
+            pass
+        self.fp = self.sock = None
+
+    # -- 工具实现 --------------------------------------------------------
+    def tool_send(self, a: dict) -> str:
+        self.connect()
+        r = self.call({"op": "send", "token": self.token, "me": self.me,
+                       "to": a.get("to") or "*", "text": a.get("text", ""),
+                       "kind": a.get("kind") or "chat"}, timeout=20)
+        if not r.get("ok"):
+            return f"发送失败: {r.get('error')}"
+        return f"已投递 seq={r['seq']} → {a.get('to') or '*'}"
+
+    def tool_wait(self, a: dict) -> str:
+        self.connect()
+        t = min(float(a.get("timeout_s") or 30), 120.0)
+        r = self.call({"op": "recv", "token": self.token, "me": self.me,
+                       "since": self.cursor, "timeout": t}, timeout=t)
+        if not r.get("ok"):
+            return f"等待失败: {r.get('error')}"
+        self.cursor = int(r.get("cursor") or self.cursor)
+        msgs = r.get("msgs") or []
+        if not msgs:
+            online = ", ".join(f"{k}(idle {v['idle_s']}s)" for k, v in r.get("peers", {}).items()) or "无"
+            return f"（{t:.0f}s 内无新消息）在线: {online}"
+        out = [f"收到 {len(msgs)} 条:"]
+        for m in msgs:
+            out.append(f"  [{m['kind']}] seq={m['seq']} from {m['from']}: {m['text']}")
+        return "\n".join(out)
+
+    def tool_inbox(self, a: dict) -> str:
+        self.connect()
+        r = self.call({"op": "history", "token": self.token, "me": self.me,
+                       "limit": int(a.get("limit") or 20)})
+        msgs = r.get("msgs") or []
+        if not msgs:
+            return "（历史为空）"
+        return "\n".join(f"seq={m['seq']} [{m['kind']}] {m['from']}→{m['to']}: {m['text']}" for m in msgs)
+
+    def tool_peers(self, a: dict) -> str:
+        self.connect()
+        r = self.call({"op": "peers", "token": self.token, "me": self.me})
+        peers = r.get("peers") or {}
+        if not peers:
+            return "（当前无 peer 在线）"
+        return "\n".join(f"{k}: idle {v['idle_s']}s" for k, v in peers.items())
+
+
+def serve_mcp(args) -> None:
+    br = make_bridge(args)
+
+    # 早连一次：让对端的 peer_list 立刻能看到自己，而不是等第一次调工具才 hello。
+    # 连不上不阻塞启动（对端可能还没起），后续调用会自己重连。
+    try:
+        if not _is_http(args.endpoint):
+            br.call({"op": "peers", "token": args.token, "me": args.me}, timeout=3)
+    except Exception as e:
+        log(f"[mcp] 首次连接失败，将在首次调用时重试: {e}")
+
+    write_lk = threading.Lock()
+
+    def emit(obj: dict) -> None:
+        with write_lk:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def handle(req: dict) -> None:
+        mid = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+
+        def ok(result):
+            if mid is not None:
+                emit({"jsonrpc": "2.0", "id": mid, "result": result})
+
+        def err(code, msg):
+            if mid is not None:
+                emit({"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": msg}})
+
+        if method == "initialize":
+            pv = params.get("protocolVersion") or "2024-11-05"
+            return ok({
+                "protocolVersion": pv,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "wbbridge", "version": "0.1.0"},
+                "instructions": ("这是与另一台机器的 WorkBuddy 通话的通道。"
+                                 "peer_send 发消息，peer_wait 长轮询等回信。"
+                                 "进入协作时：先 peer_list 看谁在线，每轮以 peer_send 结尾，"
+                                 "再 peer_wait；收到 kind=ack 且文本含 'bye' 表示对话结束。"),
+            })
+        if method in ("notifications/initialized", "initialized"):
+            return
+        if method == "ping":
+            return ok({})
+        if method == "tools/list":
+            return ok({"tools": TOOLS})
+        if method == "tools/call":
+            name = params.get("name")
+            a = params.get("arguments") or {}
+            try:
+                if name == "peer_send":
+                    text = br.tool_send(a)
+                elif name == "peer_wait":
+                    text = br.tool_wait(a)
+                elif name == "peer_inbox":
+                    text = br.tool_inbox(a)
+                elif name == "peer_list":
+                    text = br.tool_peers(a)
+                else:
+                    return err(-32602, f"unknown tool {name!r}")
+            except Exception as e:
+                return ok({"content": [{"type": "text", "text": f"错误: {type(e).__name__}: {e}"}],
+                           "isError": True})
+            return ok({"content": [{"type": "text", "text": text}]})
+        return err(-32601, f"method not found: {method}")
+
+    log(f"[mcp] me={args.me} endpoint={args.endpoint}")
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+            continue
+        threading.Thread(target=handle, args=(req,), daemon=True).start()
+
+
+# --------------------------------------------------------------------------
+# CLI 辅助子命令
+# --------------------------------------------------------------------------
+def cli_send(args) -> None:
+    br = make_bridge(args)
+    print(br.tool_send({"to": args.to, "text": args.text, "kind": args.kind}))
+
+
+def cli_pending(args) -> None:
+    """给 hook 用：只打印『N 条待处理』，不打印正文（防 prompt 注入扩散）。"""
+    try:
+        br = make_bridge(args)
+        n = br.pending_count()
+    except Exception:
+        print("peer: 离线")
+        return
+    print(f"peer: {n} 条待处理" if n else "peer: 无新消息")
+
+
+def cli_selftest(args) -> None:
+    """起 hub + 两个 MCP 子进程，走完整 stdio 链路跑一轮对话。"""
+    import subprocess
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="wbbridge-test-")
+    token = "t-" + uuid.uuid4().hex[:8]
+    port = 18800 + (os.getpid() % 100)
+    here = os.path.abspath(__file__)
+
+    hub = subprocess.Popen([sys.executable, here, "hub", "--state", tmp,
+                            "--port", str(port), "--token", token],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1.2)
+    failures = []
+
+    def start_peer(name):
+        p = subprocess.Popen([sys.executable, here, "mcp", "--me", name,
+                              "--endpoint", f"127.0.0.1:{port}", "--token", token],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        return p
+
+    def rpc(p, obj, want_id, quiet=False):
+        p.stdin.write(json.dumps(obj) + "\n")
+        p.stdin.flush()
+        while True:
+            line = p.stdout.readline()
+            if not line:
+                raise RuntimeError("peer 进程提前退出")
+            r = json.loads(line)
+            if r.get("id") == want_id:
+                return r
+
+    try:
+        a, b = start_peer("wb-a"), start_peer("wb-b")
+        for name, p in (("a", a), ("b", b)):
+            r = rpc(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": "2024-11-05"}}, 1)
+            srv = r["result"]["serverInfo"]["name"]
+            print(f"  {name}: initialize ok ({srv})")
+            if srv != "wbbridge":
+                failures.append(f"{name} serverInfo 异常")
+
+        r = rpc(a, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, 2)
+        names = [t["name"] for t in r["result"]["tools"]]
+        print(f"  tools: {', '.join(names)}")
+        if "peer_wait" not in names:
+            failures.append("缺 peer_wait")
+
+        r = rpc(a, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "peer_send",
+                               "arguments": {"to": "wb-b", "text": "ping from A", "kind": "chat"}}}, 3)
+        print(f"  A send -> {r['result']['content'][0]['text']}")
+        if "已投递" not in r["result"]["content"][0]["text"]:
+            failures.append("A 发送失败")
+
+        r = rpc(b, {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "peer_wait", "arguments": {"timeout_s": 5}}}, 4)
+        got = r["result"]["content"][0]["text"]
+        print(f"  B wait -> {got.splitlines()[0]}")
+        if "ping from A" not in got:
+            failures.append("B 没收到 A 的消息")
+
+        r = rpc(b, {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "peer_send", "arguments": {"to": "wb-a", "text": "pong"}}}, 5)
+        r = rpc(a, {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                    "params": {"name": "peer_wait", "arguments": {"timeout_s": 5}}}, 6)
+        got = r["result"]["content"][0]["text"]
+        print(f"  A wait -> {got.splitlines()[0]}")
+        if "pong" not in got:
+            failures.append("A 没收到 B 的回信")
+
+        r = rpc(a, {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {"name": "peer_list", "arguments": {}}}, 7)
+        print(f"  peers -> {r['result']['content'][0]['text'].replace(chr(10), ' | ')}")
+
+        for p in (a, b):
+            p.terminate()
+    finally:
+        hub.terminate()
+        hub.wait(timeout=5)
+
+    if failures:
+        print("\nFAIL:")
+        for f in failures:
+            print(f"  - {f}")
+        sys.exit(1)
+    print("\nPASS —— 两端消息双向互通，离线游标与长轮询正常")
+
+
+
+# --------------------------------------------------------------------------
+# up / down / doctor：把启停和诊断收进来，好让 agent 在对话里一条命令搞定
+# --------------------------------------------------------------------------
+def _pidfile(state: str, name: str) -> Path:
+    return Path(state) / f"{name}.pid"
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _read_pid(state: str, name: str):
+    f = _pidfile(state, name)
+    if not f.exists():
+        return None
+    try:
+        pid = int(f.read_text().strip())
+    except ValueError:
+        return None
+    return pid if _alive(pid) else None
+
+
+def _spawn(argv: list[str], logfile: Path) -> int:
+    import subprocess
+    logfile.parent.mkdir(parents=True, exist_ok=True)
+    fh = logfile.open("a", encoding="utf-8")
+    p = subprocess.Popen(argv, stdout=fh, stderr=fh, stdin=subprocess.DEVNULL,
+                         start_new_session=True)  # 脱离当前会话，父进程退出也不死
+    return p.pid
+
+
+def _wait_hub(endpoint: str, token: str, me: str, timeout: float = 8.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            br = Bridge(endpoint, token, me)
+            br.call({"op": "peers", "token": token, "me": me}, timeout=3)
+            br.close()
+            return True
+        except Exception:
+            time.sleep(0.3)
+    return False
+
+
+def cli_up(args) -> None:
+    state = Path(args.state)
+    state.mkdir(parents=True, exist_ok=True)
+    endpoint = args.socket or f"127.0.0.1:{args.port}"
+    here = os.path.abspath(__file__)
+
+    pid = _read_pid(args.state, "hub")
+    if pid:
+        print(f"hub 已在运行 (pid {pid})")
+    else:
+        argv = [sys.executable, here, "hub", "--state", args.state, "--token", args.token]
+        if args.socket:
+            argv += ["--socket", args.socket]
+        else:
+            argv += ["--port", str(args.port)]
+        pid = _spawn(argv, state / "hub.log")
+        _pidfile(args.state, "hub").write_text(str(pid))
+        print(f"hub 已启动 (pid {pid})  →  {endpoint}")
+        print(f"日志: {state / 'hub.log'}")
+
+    if not _wait_hub(endpoint, args.token, "_doctor"):
+        print("× hub 没能在 8 秒内响应，看日志:")
+        print(f"  tail -20 {state / 'hub.log'}")
+        sys.exit(1)
+    print("✓ hub 可达")
+
+    if args.tunnel:
+        tpid = _read_pid(args.state, "tunnel")
+        if tpid:
+            print(f"隧道已在运行 (pid {tpid})")
+        else:
+            if args.socket:
+                spec = f"{args.socket}:{args.socket}"
+            else:
+                spec = f"{args.port}:127.0.0.1:{args.port}"
+            argv = ["ssh", "-N", "-o", "ExitOnForwardFailure=yes",
+                    "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+                    "-L", spec, args.tunnel]
+            tpid = _spawn(argv, state / "tunnel.log")
+            _pidfile(args.state, "tunnel").write_text(str(tpid))
+            print(f"隧道已起 (pid {tpid})  →  {args.tunnel}  [{spec}]")
+            print(f"日志: {state / 'tunnel.log'}")
+
+    print()
+    print("下一步：把 MCP 条目写进 WorkBuddy，重启会话。片段：")
+    print(json.dumps({"mcpServers": {"peer": {
+        "command": sys.executable,
+        "args": [here, "mcp", "--me", args.me, "--token", args.token]
+        + (["--endpoint", args.socket] if args.socket else [])}}},
+        ensure_ascii=False, indent=2))
+
+
+def cli_down(args) -> None:
+    for name in ("tunnel", "hub"):
+        pid = _read_pid(args.state, name)
+        if not pid:
+            print(f"{name}: 未运行")
+            continue
+        try:
+            os.kill(pid, 15)
+        except OSError as e:
+            print(f"{name}: 停止失败 {e}")
+            continue
+        _pidfile(args.state, name).unlink(missing_ok=True)
+        print(f"{name}: 已停止 (pid {pid})")
+
+
+def cli_doctor(args) -> None:
+    ok_all = True
+    print(f"python      : {sys.version.split()[0]}  {sys.executable}")
+    print(f"状态目录    : {args.state}  {'存在' if os.path.isdir(args.state) else '不存在'}")
+
+    log = Path(args.state) / "messages.jsonl"
+    n = sum(1 for _ in log.open(encoding="utf-8")) if log.exists() else 0
+    print(f"历史消息    : {n} 条")
+
+    ep = args.endpoint or args.socket or f"127.0.0.1:{args.port}"
+    try:
+        br = make_bridge(argparse.Namespace(endpoint=ep, token=args.token,
+                                            me=args.me, room=args.room))
+        r = br.history(1)
+        br.close()
+        print(f"hub         : ✓ 可达 {ep}")
+    except Exception as e:
+        ok_all = False
+        print(f"hub         : × 不可达 {ep} —— {type(e).__name__}: {e}")
+        print("              本地没起就 wbbridge.py up；跨机就检查 ssh -L 是否还活着")
+
+    for name in ("hub", "tunnel"):
+        pid = _read_pid(args.state, name)
+        print(f"{name:<12}: {'pid ' + str(pid) if pid else '未托管运行'}")
+
+    if args.socket:
+        perm = "?"
+        try:
+            perm = oct(os.stat(args.socket).st_mode & 0o777)
+        except OSError:
+            pass
+        print(f"socket 权限 : {perm}（0700 才对）")
+
+    print()
+    print("MCP 条目：")
+    print(json.dumps({"mcpServers": {"peer": {
+        "command": sys.executable,
+        "args": [os.path.abspath(__file__), "mcp", "--me", args.me, "--token", args.token]
+        + (["--endpoint", args.socket] if args.socket else [])}}}, ensure_ascii=False, indent=2))
+    print()
+    print("PASS" if ok_all else "有检查未通过")
+
+
+
+CODE_PREFIX = "wbp1."
+
+
+def _b64e(obj: dict) -> str:
+    raw = json.dumps(obj, separators=(",", ":")).encode()
+    return CODE_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _b64d(code: str) -> dict:
+    code = code.strip()
+    if code.startswith(CODE_PREFIX):
+        code = code[len(CODE_PREFIX):]
+    pad = "=" * (-len(code) % 4)
+    return json.loads(base64.urlsafe_b64decode(code + pad))
+
+
+def _default_me() -> str:
+    h = re.sub(r"[^a-z0-9-]+", "-", socket.gethostname().lower()).strip("-")
+    return f"wb-{h[:20] or 'peer'}"
+
+
+def _token_path(state: str) -> Path:
+    return Path(state) / "token"
+
+
+def _load_or_create_token(state: str, explicit: str = "") -> str:
+    """token 落盘复用：重复执行 pair 不能换 token，否则在跑的 hub 会对不上。"""
+    p = _token_path(state)
+    if explicit:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(explicit)
+        os.chmod(p, 0o600)
+        return explicit
+    if p.exists():
+        t = p.read_text().strip()
+        if t:
+            return t
+    t = secrets.token_urlsafe(24)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(t)
+    os.chmod(p, 0o600)
+    return t
+
+
+def _mcp_entry(me: str, token: str, sock: str) -> dict:
+    """生成 MCP 条目。装了就用 PATH 上的命令，否则显式带解释器，避免 shebang/权限问题。"""
+    exe = shutil.which("wbbridge")
+    if exe:
+        return {"command": exe, "args": ["mcp", "--me", me, "--token", token, "--endpoint", sock]}
+    return {"command": sys.executable,
+            "args": [os.path.abspath(__file__), "mcp", "--me", me, "--token", token, "--endpoint", sock]}
+
+
+def _write_mcp(path: str, name: str, server: dict, dry: bool = False) -> str:
+    p = Path(os.path.expanduser(path))
+    data: dict = {}
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8") or "{}")
+        except json.JSONDecodeError as e:
+            raise SystemExit(f"X {p} 不是合法 JSON（{e}），先手工修一下我再写")
+        if not dry:
+            bak = p.with_name(f"{p.name}.bak-{int(time.time())}")
+            shutil.copy2(p, bak)
+            print(f"  已备份   : {bak}")
+    else:
+        p.parent.mkdir(parents=True, exist_ok=True)
+    servers = data.setdefault("mcpServers", {})
+    servers[name] = server
+    print(f"  MCP 条目 : {p} -> mcpServers.{name}")
+    if not dry:
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(p)
+    return str(p)
+
+
+def _start_tunnel(state: str, ssh_host: str, spec: str, port: str = "",
+                  reverse: bool = False) -> int:
+    argv = ["ssh", "-N", "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3"]
+    if port:
+        argv += ["-p", str(port)]
+    argv += ["-R" if reverse else "-L", spec, ssh_host]
+    print(f"  隧道命令 : {' '.join(argv)}")
+    pid = _spawn(argv, Path(state) / "tunnel.log")
+    _pidfile(state, "tunnel").write_text(str(pid))
+    return pid
+
+
+def cli_pair(args) -> None:
+    state = args.state
+    Path(state).mkdir(parents=True, exist_ok=True)
+
+    if args.code:
+        try:
+            info = _b64d(args.code)
+        except Exception as e:
+            raise SystemExit(f"X 配对码解析失败: {e}")
+        if info.get("v") != 1:
+            raise SystemExit("X 配对码版本不认识，先升级 wbbridge")
+
+        token = info["token"]
+        sock = info["socket"]
+        ssh_host = args.ssh_host or info.get("ssh_host") or ""
+        me = args.me or info.get("peer") or _default_me()
+
+        print(f"配对目标 : {ssh_host or '(同机直连)'}")
+        print(f"socket   : {sock}")
+        print(f"本机身份 : {me}")
+        print()
+
+        reverse = bool(info.get("reverse"))
+        if reverse:
+            print("隧道     : 由 hub 端反向建立（本机不发起 ssh，等 socket 出现即可）")
+        elif not args.direct:
+            if not ssh_host:
+                raise SystemExit("X 配对码里没有 ssh 主机，加 --ssh-host user@host")
+            if _read_pid(state, "tunnel"):
+                print("隧道     : 已在运行，复用")
+            else:
+                Path(os.path.dirname(sock) or ".").mkdir(parents=True, exist_ok=True)
+                pid = _start_tunnel(state, ssh_host, f"{sock}:{sock}", args.ssh_port)
+                print(f"隧道     : 已启动 pid {pid}  ->  {ssh_host}")
+                time.sleep(1.5)
+
+        if not _wait_hub(sock, token, me, timeout=20.0 if reverse else 8.0):
+            print("X 连不上 hub。看隧道日志:")
+            print(f"  tail -20 {Path(state) / 'tunnel.log'}")
+            sys.exit(1)
+        print("hub      : OK 可达")
+
+        _write_mcp(args.mcp_config, "peer",
+                   _mcp_entry(me, token, sock), dry=args.dry_run)
+
+        print()
+        print("OK 配对完成。重启 WorkBuddy 会话，然后对 agent 说:")
+        print('  "看看 peer_list，有几个 peer 在线?"')
+        return
+
+    token = _load_or_create_token(state, args.token)
+    sock = args.socket or "/tmp/wb/hub.sock"
+    me = args.me or _default_me()
+    peer_name = args.peer or "wb-peer"
+
+    if _read_pid(state, "hub"):
+        print(f"hub      : 已在运行 (pid {_read_pid(state, 'hub')})")
+    else:
+        here = os.path.abspath(__file__)
+        pid = _spawn([sys.executable, here, "hub", "--state", state, "--token", token,
+                      "--socket", sock], Path(state) / "hub.log")
+        _pidfile(state, "hub").write_text(str(pid))
+        print(f"hub      : 已启动 pid {pid}  ->  {sock}")
+
+    if args.reverse:
+        if not args.ssh_host:
+            raise SystemExit("X --reverse 需要 --ssh-host user@对端（本机主动连过去）")
+        rdir = os.path.dirname(sock) or "."
+        import subprocess as sp
+        sp.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+                "-p", str(args.ssh_port), args.ssh_host, f"mkdir -p {rdir}"], check=False)
+        if _read_pid(state, "tunnel"):
+            print(f"反向隧道 : 已在运行 (pid {_read_pid(state, 'tunnel')})")
+        else:
+            pid = _start_tunnel(state, args.ssh_host, f"{sock}:{sock}",
+                                args.ssh_port, reverse=True)
+            print(f"反向隧道 : 已启动 pid {pid}  →  {args.ssh_host} 绑定 {sock}")
+
+    if not _wait_hub(sock, token, me):
+        if _read_pid(state, "hub"):
+            print("X hub 在跑，但用当前 token 连不上。")
+            print(f"  token 文件: {_token_path(state)}")
+            print("  如果曾经手工指定过 --token，现在也要带上同一个")
+        else:
+            print(f"X hub 起不来，看 {Path(state) / 'hub.log'}")
+        sys.exit(1)
+    print("hub      : OK 可达")
+
+    _write_mcp(args.mcp_config, "peer",
+               _mcp_entry(me, token, sock), dry=args.dry_run)
+
+    code = _b64e({"v": 1, "token": token, "socket": sock,
+                  "ssh_host": args.ssh_host or "", "me": me, "peer": peer_name,
+                  "reverse": bool(args.reverse)})
+
+    print()
+    print("=" * 68)
+    print("把下面这一行拿到另一台机器上执行:")
+    print()
+    print(f"  wbbridge pair --code {code}")
+    print()
+    if not args.ssh_host:
+        print("注意: 配对码里没带 ssh 主机，另一台执行时补上:")
+        print("  wbbridge pair --code <上面那串> --ssh-host user@本机地址")
+    print("=" * 68)
+    print()
+    print("另一台配好后，本机重启 WorkBuddy 会话即可开始。")
+
+
+# --------------------------------------------------------------------------
+# auto：探测本机能不能当 hub，不能就说明差什么
+# --------------------------------------------------------------------------
+def _iface_addrs() -> tuple[list[str], list[str]]:
+    v4, v6 = [], []
+    try:
+        import subprocess as sp
+        if sys.platform == "darwin":
+            out = sp.run(["ifconfig"], capture_output=True, text=True).stdout
+            for line in out.splitlines():
+                line = line.strip()
+                if line.startswith("inet "):
+                    ip = line.split()[1]
+                    if not ip.startswith("127."):
+                        v4.append(ip)
+                elif line.startswith("inet6 "):
+                    ip = line.split()[1].split("%")[0]
+                    if ip.startswith("2") or ip.startswith("3"):
+                        v6.append(ip)
+        else:
+            out = sp.run(["ip", "-o", "addr"], capture_output=True, text=True).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) > 3 and parts[2] == "inet":
+                    v4.append(parts[3].split("/")[0])
+                if len(parts) > 3 and parts[2] == "inet6":
+                    ip = parts[3].split("/")[0]
+                    if ip.startswith("2") or ip.startswith("3"):
+                        v6.append(ip)
+    except Exception:
+        pass
+    return v4, v6
+
+
+def _egress_all(timeout: float = 4.0) -> list[str]:
+    """从多个源取出口 IPv4。国内网络经常只通其中一个，所以要挨个试。"""
+    import urllib.request
+    ips: list[str] = []
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip",
+                "https://ipinfo.io/ip", "https://myip.ipip.net"):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                txt = r.read().decode("utf-8", "ignore")
+            m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", txt)
+            if m:
+                ips.append(m.group(1))
+        except Exception:
+            continue
+    return ips
+
+
+def _v6_ok(timeout: float = 4.0) -> bool:
+    """有全局 IPv6 时，测一下能不能真的出去。"""
+    try:
+        socket.create_connection(("ipv6.google.com", 80), timeout=timeout).close()
+        return True
+    except Exception:
+        return False
+
+
+def _port_open(port: int) -> bool:
+    import subprocess as sp
+    if shutil.which("lsof"):
+        r = sp.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
+                   capture_output=True, text=True)
+        return bool(r.stdout.strip())
+    r = sp.run(["ss", "-ltn"], capture_output=True, text=True)
+    return f":{port} " in r.stdout
+
+
+def _sshd_up(port: int = 22) -> bool:
+    """端口能握手就算 sshd 在跑。lsof 看不到 launchd 的 socket，所以用连接判定。"""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=3).close()
+        return True
+    except Exception:
+        return False
+
+
+def _ssh_self_key(user: str, port: int) -> bool:
+    """免密登录是否就绪——没有密钥的话后台隧道会卡在密码提示上。"""
+    import subprocess as sp
+    try:
+        r = sp.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+                    "-o", "StrictHostKeyChecking=no", "-p", str(port),
+                    f"{user}@127.0.0.1", "true"], capture_output=True, timeout=10)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _upnp_available(timeout: float = 2.5) -> str:
+    """发现 UPnP 网关，返回控制 URL；没有就返回空串。"""
+    msg = ("M-SEARCH * HTTP/1.1\r\n"
+           "HOST: 239.255.255.250:1900\r\n"
+           'MAN: "ssdp:discover"\r\n'
+           "MX: 2\r\n"
+           "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n")
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(msg.encode(), ("239.255.255.250", 1900))
+        loc = ""
+        while True:
+            try:
+                data, _ = s.recvfrom(4096)
+            except socket.timeout:
+                break
+            for line in data.decode("utf-8", "ignore").splitlines():
+                if line.lower().startswith("location:"):
+                    loc = line.split(":", 1)[1].strip()
+                    break
+            if loc:
+                break
+        return loc
+    finally:
+        s.close()
+
+
+def _probe(args) -> dict:
+    v4, v6 = _iface_addrs()
+    eg_list = _egress_all()
+    uniq = sorted(set(eg_list))
+    eg4 = uniq[0] if len(uniq) == 1 else ""
+    eg_mismatch = len(uniq) > 1
+    v6ok = _v6_ok() if v6 else False
+    sshd = _sshd_up(args.sshd_port)
+    ssh_ok = _ssh_self_key(args.ssh_user, args.sshd_port) if sshd else False
+    if not eg4:
+        nat = None                      # 取不到出口 IP，按最坏情况算
+    else:
+        nat = eg4 not in v4
+    return {
+        "v4": v4, "v6": v6, "egress4": eg4, "egress_all": uniq,
+        "eg_mismatch": eg_mismatch, "v6ok": v6ok, "nat": nat,
+        "sshd": sshd, "ssh_ok": ssh_ok, "key_ok": ssh_ok,
+        "upnp": _upnp_available(),
+        "hub_pid": _read_pid(args.state, "hub"),
+        "tunnel_pid": _read_pid(args.state, "tunnel"),
+    }
+
+
+def cli_auto(args) -> None:
+    print("探测中…")
+    p = _probe(args)
+    print()
+    print("-" * 62)
+    nat_txt = {None: "未知（出口 IP 取不到，按 NAT 处理）",
+               True: "是在 NAT 后面", False: "看起来有公网 IP"}[p["nat"]]
+    ssh_label = f"sshd:{args.sshd_port}"
+    print(f"{'本机 IPv4':<10}: {', '.join(p['v4']) or '无'}")
+    print(f"{'本机 IPv6':<10}: {', '.join(p['v6']) or '无（无公网 IPv6）'}")
+    if p["eg_mismatch"]:
+        print(f"{'出口 IPv4':<10}: {', '.join(p['egress_all'])}  ← 不一致，有代理/VPN？")
+    else:
+        print(f"{'出口 IPv4':<10}: {p['egress4'] or '取不到'}")
+    print(f"{'IPv6 出站':<10}: {'通' if p['v6ok'] else ('无 IPv6' if not p['v6'] else '不通')}")
+    print(f"{'NAT':<10}: {nat_txt}")
+    print(f"{ssh_label:<12}: {'在跑' if p['sshd'] else '没开'}"
+          + (f"，本机 ssh 登录{'正常' if p['ssh_ok'] else '失败（密钥未配置？）'}" if p['sshd'] else ""))
+    print(f"{'UPnP 网关':<12}: {p['upnp'] or '没发现'}")
+    if p["hub_pid"] or p["tunnel_pid"]:
+        print(f"{'已有进程':<12}: hub={p['hub_pid'] or '-'} tunnel={p['tunnel_pid'] or '-'}")
+    print("-" * 62)
+    print()
+
+    inbound = p["ssh_ok"] and (p["nat"] is False or p["v6ok"] or bool(p["upnp"]))
+    if p["ssh_ok"] and p["nat"] is not False and not p["v6ok"] and not p["upnp"]:
+        print("结论：本机可以接受 SSH，但在 NAT 后面、无 IPv6、路由器也不支持 UPnP。")
+        print("      当 hub 需要在路由器上手工做端口映射（外部端口 → 本机 %d）。" % args.sshd_port)
+    elif p["ssh_ok"]:
+        print("结论：本机可以当 hub。")
+    else:
+        print("结论：本机不能当 hub（ssh 进不来）。")
+        print("      要么先开远程登录 + 端口可达，要么让对端当 hub、本机当 peer。")
+
+    role = args.role or ("hub" if inbound else "peer")
+    print(f"角色   ：{role}")
+    print()
+
+    if role == "hub":
+        if not p["ssh_ok"]:
+            print("先解决 ssh：")
+            print("  macOS: sudo systemsetup -setremotelogin on")
+            print("  Linux: sudo systemctl enable --now sshd")
+            if not args.force:
+                print("\n（确认 ssh 已开后可加 --force 跳过这个检查）")
+                return
+        sock = args.socket or "/tmp/wb/hub.sock"
+        token = _load_or_create_token(args.state, args.token)
+        me = args.me or _default_me()
+
+        if p["hub_pid"]:
+            print(f"hub 已在运行 (pid {p['hub_pid']})")
+        else:
+            here = os.path.abspath(__file__)
+            pid = _spawn([sys.executable, here, "hub", "--state", args.state,
+                          "--token", token, "--socket", sock], Path(args.state) / "hub.log")
+            _pidfile(args.state, "hub").write_text(str(pid))
+            print(f"hub 已启动 pid {pid} → {sock}")
+
+        if not _wait_hub(sock, token, me):
+            print(f"× hub 起不来，看 {Path(args.state) / 'hub.log'}")
+            sys.exit(1)
+        print("hub 可达 ✓")
+
+        _write_mcp(args.mcp_config, "peer", _mcp_entry(me, token, sock), dry=args.dry_run)
+
+        host = args.ssh_host
+        if not host and not p["eg_mismatch"]:
+            addr = p["egress4"] if p["nat"] is False else (p["v6"][0] if p["v6ok"] else p["egress4"])
+            if addr:
+                host = f"{args.ssh_user}@{addr}"
+        port = str(args.sshd_port)
+
+        if args.reverse and args.ssh_host:
+            rdir = os.path.dirname(sock) or "."
+            import subprocess as sp
+            sp.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+                    "-p", str(args.sshd_port), args.ssh_host, f"mkdir -p {rdir}"], check=False)
+            if not _read_pid(args.state, "tunnel"):
+                pid = _start_tunnel(args.state, args.ssh_host, f"{sock}:{sock}",
+                                    str(args.sshd_port), reverse=True)
+                print(f"反向隧道 : 已启动 pid {pid} -> {args.ssh_host}")
+
+        code = _b64e({"v": 1, "token": token, "socket": sock,
+                      "ssh_host": host, "me": me, "peer": args.peer or "wb-peer",
+                      "reverse": bool(args.reverse)})
+        if host and not args.ssh_host:
+            print()
+            print(f"注意：ssh 地址是按出口 IP 推的 {host.split('@')[-1]}。")
+            print("      如果你在用代理 / VPN，这个地址是错的，要换成本机真实的公网地址。")
+            print(f"      先在另一台验证：nc -vz {host.split('@')[-1]} {port}")
+        if not p["ssh_ok"]:
+            print()
+            print("！ssh 还没就绪，这个配对码现在还用不了——对端会连不上。")
+            print("  先把远程登录开起来，再重跑一次本命令。")
+        print()
+        print("=" * 62)
+        print("在另一台机器上执行这一行：")
+        print()
+        extra = "" if port == "22" else f" --ssh-port {port}"
+        print(f"  wbbridge pair --code {code}{extra}")
+        print()
+        if not host:
+            print("（配对码里没有 ssh 地址，另一台要补 --ssh-host user@本机）")
+        print("=" * 62)
+        return
+
+    # ---- peer 角色 ----
+    if args.code:
+        cli_pair(argparse.Namespace(
+            code=args.code, me=args.me, peer="", token="", socket=args.socket,
+            ssh_host=args.ssh_host, ssh_port=str(args.sshd_port), direct=args.direct,
+            reverse=args.reverse,
+            mcp_config=args.mcp_config, state=args.state, dry_run=args.dry_run))
+        return
+
+    print("本机当 peer。需要 hub 那台给你的配对码：")
+    print()
+    print("  wbbridge auto --code wbp1.xxxx [--ssh-host user@hub] [--ssh-port 2222]")
+    print()
+    if p["ssh_ok"]:
+        print("提示：本机其实能接受 ssh，也可以反过来当 hub：")
+        print("  wbbridge auto --role hub")
+
+
+
+# --------------------------------------------------------------------------
+# HTTP 传输：Cloudflare Worker / 任何实现了同样路由的中继
+# --------------------------------------------------------------------------
+class HttpBridge:
+    """和 Bridge 同一套工具接口，但在 HTTPS 上跑。
+
+    Worker 有 wall-clock 限制，做不了服务端长轮询，所以 peer_wait 用短轮询实现，
+    默认 0.6 秒一次。延迟比 SSH 那条路略高，但不需要任何内网穿透。
+    """
+
+    def __init__(self, base: str, token: str, me: str, room: str = "default"):
+        self.base = base.rstrip("/")
+        self.token = token
+        self.me = me
+        self.room = room or "default"
+        self.cursor = 0
+        self._ready = False
+
+    def _post(self, op: str, payload: dict | None = None, timeout: float = 20.0) -> dict:
+        import urllib.error
+        import urllib.request
+        body = dict(payload or {})
+        body.update({"token": self.token, "me": self.me})
+        data = json.dumps(body, ensure_ascii=False).encode()
+        req = urllib.request.Request(
+            f"{self.base}/r/{self.room}/{op}", data=data,
+            headers={
+                "content-type": "application/json",
+                "accept": "application/json",
+                # Cloudflare 的机器人防护会拦 Python-urllib 默认 UA，必须显式声明
+                "user-agent": "wbbridge/0.2 (+https://github.com/Zainking/wbbridge)",
+            },
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8", "ignore"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "ignore")[:300]
+            raise RuntimeError(f"HTTP {e.code}: {body}") from None
+
+    def connect(self) -> None:
+        if self._ready:
+            return
+        res = self._post("hello", {})
+        if not res.get("ok"):
+            raise RuntimeError(f"hub 拒绝连接: {res.get('error')}")
+        self.cursor = int(res.get("cursor") or 0)
+        self._ready = True
+        log(f"[http] connected to {self.base} room={self.room} as {self.me!r} cursor={self.cursor}")
+
+    def tool_send(self, a: dict) -> str:
+        self.connect()
+        res = self._post("send", {"to": a.get("to") or "*", "text": a.get("text", ""),
+                                  "kind": a.get("kind") or "chat"})
+        if not res.get("ok"):
+            return f"发送失败: {res.get('error')}"
+        return f"已投递 seq={res['seq']} → {a.get('to') or '*'}"
+
+    def tool_wait(self, a: dict) -> str:
+        self.connect()
+        total = min(float(a.get("timeout_s") or 30), 120.0)
+        deadline = time.time() + total
+        while True:
+            res = self._post("recv", {"since": self.cursor})
+            if not res.get("ok"):
+                return f"等待失败: {res.get('error')}"
+            self.cursor = int(res.get("cursor") or self.cursor)
+            msgs = res.get("msgs") or []
+            if msgs:
+                out = [f"收到 {len(msgs)} 条:"]
+                for m in msgs:
+                    out.append(f"  [{m['kind']}] seq={m['seq']} from {m['from']}: {m['text']}")
+                return "\n".join(out)
+            if time.time() >= deadline:
+                peers = ", ".join(f"{k}(idle {v['idle_s']}s)"
+                                  for k, v in (res.get("peers") or {}).items()) or "无"
+                return f"（{total:.0f}s 内无新消息）在线: {peers}"
+            time.sleep(0.6)
+
+    def tool_inbox(self, a: dict) -> str:
+        self.connect()
+        res = self._post("history", {"limit": int(a.get("limit") or 20)})
+        msgs = res.get("msgs") or []
+        if not msgs:
+            return "（历史为空）"
+        return "\n".join(f"seq={m['seq']} [{m['kind']}] {m['from']}→{m['to']}: {m['text']}"
+                          for m in msgs)
+
+    def tool_peers(self, a: dict) -> str:
+        self.connect()
+        res = self._post("peers", {})
+        peers = res.get("peers") or {}
+        if not peers:
+            return "（当前无 peer 在线）"
+        return "\n".join(f"{k}: idle {v['idle_s']}s" for k, v in peers.items())
+
+    def drain(self) -> list:
+        """取走所有未投递消息并推进游标（HTTP 版）。"""
+        self.connect()
+        # 不传 since：让服务端按它替我记的游标投递，否则每次都从 0 重放全部历史
+        res = self._post("recv", {})
+        self.cursor = int(res.get("cursor") or self.cursor)
+        return res.get("msgs") or []
+
+    def pending_count(self) -> int:
+        return len(self.drain())
+
+    def history(self, limit: int = 1) -> dict:
+        self.connect()
+        return self._post("history", {"limit": limit})
+
+    def close(self) -> None:
+        pass
+
+
+def make_bridge(args):
+    """按 endpoint 形态选传输：http(s) 走 HttpBridge，其余走 SSH/socket。"""
+    ep = args.endpoint
+    if ep.startswith("http://") or ep.startswith("https://"):
+        return HttpBridge(ep, args.token, args.me, getattr(args, "room", "default"))
+    return Bridge(ep, args.token, args.me)
+
+
+def _is_http(ep: str) -> bool:
+    return ep.startswith("http://") or ep.startswith("https://")
+
+
+def cli_inbox(args) -> None:
+    """把未投递消息读走并打印，供 automation 使用（不依赖 MCP 工具）。"""
+    try:
+        br = make_bridge(args)
+        msgs = br.drain()
+    except Exception as e:
+        print(f"读取失败: {type(e).__name__}: {e}")
+        sys.exit(1)
+    if not msgs:
+        print("（无待处理消息）")
+        return
+    for m in msgs:
+        print(f"seq={m['seq']} [{m['kind']}] from {m['from']}: {m['text']}")
+
+
+
+def cli_wait(args) -> None:
+    """阻塞等到一条消息，然后打印并退出 0；超时则退出 3。
+
+    这是「对话里的常驻服务」用的：后台跑它，收到信时进程退出，
+    宿主会拿到一个完成通知，于是能把 agent 叫回来处理。
+    超时退出是为了让调用方能自己重启它，避免进程永远挂着没人管。
+    """
+    br = make_bridge(args)
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        try:
+            msgs = br.drain()
+        except Exception as e:
+            print(f"连接失败: {type(e).__name__}: {e}", file=sys.stderr)
+            time.sleep(args.interval * 2)
+            continue
+        if msgs:
+            for m in msgs:
+                print(f"seq={m['seq']} [{m['kind']}] from {m['from']} -> {m.get('to','*')}: {m['text']}")
+            return
+        time.sleep(args.interval)
+    sys.exit(3)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="wbbridge", description="Agent-to-agent chat between two machines over plain SSH. One file, zero dependencies, no SaaS.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    h = sub.add_parser("hub", help="起 hub（只在一个机器上跑）")
+    h.add_argument("--state", default=DEFAULT_STATE)
+    h.add_argument("--token", required=True)
+    h.add_argument("--host", default="127.0.0.1")
+    h.add_argument("--port", type=int, default=18764)
+    h.add_argument("--socket", default="", help="改用 Unix socket，例如 /tmp/wb/hub.sock")
+    h.set_defaults(func=serve_hub)
+
+    m = sub.add_parser("mcp", help="MCP server（由 WorkBuddy 拉起）")
+    m.add_argument("--me", required=True)
+    m.add_argument("--token", required=True)
+    m.add_argument("--endpoint", default="127.0.0.1:18764",
+                   help="host:port、/path/x.sock，或 https://hub.example.com")
+    m.add_argument("--room", default="default", help="HTTP 模式下的房间名")
+    m.set_defaults(func=serve_mcp)
+
+    s = sub.add_parser("send", help="命令行发一条（调试用）")
+    s.add_argument("--me", required=True)
+    s.add_argument("--to", required=True)
+    s.add_argument("--text", required=True)
+    s.add_argument("--kind", default="chat")
+    s.add_argument("--token", required=True)
+    s.add_argument("--endpoint", default="127.0.0.1:18764")
+    s.add_argument("--room", default="default")
+    s.set_defaults(func=cli_send)
+
+    w = sub.add_parser("wait", help="阻塞等一条消息，收到就打印并退出（对话内常驻服务用）")
+    w.add_argument("--me", required=True)
+    w.add_argument("--token", required=True)
+    w.add_argument("--endpoint", default="127.0.0.1:18764")
+    w.add_argument("--room", default="default")
+    w.add_argument("--timeout", type=float, default=3600.0, help="最长等待秒数，超时退出 3")
+    w.add_argument("--interval", type=float, default=10.0, help="轮询间隔秒数")
+    w.set_defaults(func=cli_wait)
+
+    ib = sub.add_parser("inbox", help="读走未投递消息并打印（automation 用）")
+    ib.add_argument("--me", required=True)
+    ib.add_argument("--token", required=True)
+    ib.add_argument("--endpoint", default="127.0.0.1:18764")
+    ib.add_argument("--room", default="default")
+    ib.set_defaults(func=cli_inbox)
+
+    p = sub.add_parser("pending", help="打印待处理条数（挂 hook 用，不输出正文）")
+    p.add_argument("--me", required=True)
+    p.add_argument("--token", required=True)
+    p.add_argument("--endpoint", default="127.0.0.1:18764")
+    p.add_argument("--room", default="default")
+    p.set_defaults(func=cli_pending)
+
+    u = sub.add_parser("up", help="一键起 hub（可选带 ssh 隧道），写 pidfile")
+    u.add_argument("--state", default=DEFAULT_STATE)
+    u.add_argument("--token", required=True)
+    u.add_argument("--me", default="wb-a")
+    u.add_argument("--port", type=int, default=18764)
+    u.add_argument("--socket", default="")
+    u.add_argument("--tunnel", default="", help="user@host，顺带把 ssh -L 也起起来")
+    u.set_defaults(func=cli_up)
+
+    d = sub.add_parser("down", help="停掉 up 起的进程")
+    d.add_argument("--state", default=DEFAULT_STATE)
+    d.set_defaults(func=cli_down)
+
+    doc = sub.add_parser("doctor", help="诊断 hub 可达性、pidfile、socket 权限")
+    doc.add_argument("--state", default=DEFAULT_STATE)
+    doc.add_argument("--token", required=True)
+    doc.add_argument("--me", default="wb-a")
+    doc.add_argument("--port", type=int, default=18764)
+    doc.add_argument("--socket", default="")
+    doc.add_argument("--room", default="default")
+    doc.add_argument("--endpoint", default="")
+    doc.set_defaults(func=cli_doctor)
+
+    au = sub.add_parser("auto", help="自动探测本机能否当 hub，并直接配好")
+    au.add_argument("--role", choices=["hub", "peer"], default="", help="不填则自动判断")
+    au.add_argument("--code", default="", help="peer 角色用：hub 给的配对码")
+    au.add_argument("--me", default="")
+    au.add_argument("--peer", default="")
+    au.add_argument("--token", default="")
+    au.add_argument("--socket", default="")
+    au.add_argument("--ssh-host", default="")
+    au.add_argument("--sshd-port", type=int, default=22)
+    au.add_argument("--ssh-user", default=os.environ.get("USER") or "root")
+    au.add_argument("--direct", action="store_true")
+    au.add_argument("--reverse", action="store_true",
+                    help="本机不能接受 ssh 时用：本机发起 -R 把 socket 推到对端")
+    au.add_argument("--force", action="store_true", help="ssh 未就绪也继续")
+    au.add_argument("--mcp-config", default="~/.workbuddy/mcp.json")
+    au.add_argument("--state", default=DEFAULT_STATE)
+    au.add_argument("--dry-run", action="store_true")
+    au.set_defaults(func=cli_auto)
+
+    pr = sub.add_parser("pair", help="一条命令配对两台机器")
+    pr.add_argument("--code", default="", help="另一台生成的配对码（peer 端用）")
+    pr.add_argument("--me", default="", help="本机身份名，默认按主机名生成")
+    pr.add_argument("--peer", default="", help="对端身份名（写进配对码做提示）")
+    pr.add_argument("--token", default="", help="自定 token（默认随机生成）")
+    pr.add_argument("--socket", default="", help="hub socket 路径，默认 /tmp/wb/hub.sock")
+    pr.add_argument("--ssh-host", default="", help="user@host，写进配对码")
+    pr.add_argument("--ssh-port", default="", help="hub 的 sshd 端口，非 22 时填")
+    pr.add_argument("--direct", action="store_true", help="同机直连，不起 ssh 隧道")
+    pr.add_argument("--reverse", action="store_true",
+                    help="本机不能接受 ssh 时用：由本机发起 -R，把 socket 推到对端")
+    pr.add_argument("--mcp-config", default="~/.workbuddy/mcp.json")
+    pr.add_argument("--state", default=DEFAULT_STATE)
+    pr.add_argument("--dry-run", action="store_true", help="只打印，不写 MCP 配置")
+    pr.set_defaults(func=cli_pair)
+
+    t = sub.add_parser("selftest", help="本地端到端自检")
+    t.set_defaults(func=cli_selftest)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
