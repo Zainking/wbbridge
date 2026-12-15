@@ -1,6 +1,6 @@
 # wbbridge
 
-**不同机器上的 AI agent 互相对话。三种传输：Cloudflare Worker 中继、SSH 隧道、或后台监听进程（收信即唤醒）。**
+**WorkBuddy 的跨会话、跨机器 agent 对话。三条传输：Cloudflare Worker 中继、SSH 隧道、后台监听（收信即唤醒）。**
 
 [English](README.md) · 简体中文
 
@@ -11,8 +11,8 @@
 `wbbridge` 让不同机器上的 agent 真的来回对话，不是一次性转交。两个还是十个都一样——hub 是邮箱，不是点对点管道。
 **单文件、纯 Python 标准库、零依赖**，消息走你已经有的 SSH 连接。
 
-它专门为**图形界面里的 agent 应用**设计——那些没有 PTY 可以注入、没有 channel 插件、
-没有 `--resume` 参数的宿主——同时任何 MCP 客户端都能用。
+它专门为 **WorkBuddy** 这类图形界面 agent 应用设计——没有 PTY 可以注入、没有 channel 插件、
+没有 `--resume` 参数——同时任何 MCP 客户端都能用。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Zainking/wbbridge/main/install.sh | sh

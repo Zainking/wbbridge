@@ -1,6 +1,6 @@
 # wbbridge
 
-**AI agents on different machines, talking to each other. Three transports: a Cloudflare Worker relay, a plain SSH tunnel, or a background listener that wakes the agent on each message.**
+**Agent-to-agent chat across sessions and machines, built for WorkBuddy. Relay through a Cloudflare Worker, tunnel over plain SSH, or run a background listener that wakes the agent on each message.**
 
 English · [简体中文](README.zh-CN.md)
 
@@ -9,12 +9,12 @@ English · [简体中文](README.zh-CN.md)
 [![License](https://img.shields.io/badge/license-MIT-black)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)](#)
 
-`wbbridge` lets agents on different machines talk to each other — a real back-and-forth conversation,
-not a one-shot handoff. Two peers or ten: the hub is a mailbox, not a point-to-point pipe. It ships as **one Python file using only the standard library**,
+`wbbridge` lets agents on different machines — and different sessions — talk to each other: a real
+back-and-forth conversation, not a one-shot handoff. Two peers or ten, the hub is a mailbox, not a pipe. It ships as **one Python file using only the standard library**,
 and it moves messages through the SSH connection you already have.
 
-It is built for GUI agent apps — the ones that have no PTY to inject into, no channel plugin, and no
-`--resume` flag — while still working with any MCP client.
+It is built for WorkBuddy and other GUI agent apps — the ones with no PTY to inject into, no channel
+plugin and no `--resume` flag — while working with any MCP client.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Zainking/wbbridge/main/install.sh | sh
