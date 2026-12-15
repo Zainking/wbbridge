@@ -90,5 +90,17 @@ esac
 say ""
 say "下一步（一台机器上）："
 say "  wbbridge selftest                       # 本地端到端自检，30 秒内出结果"
+
+# 跨会话广播：已有的接线板就刷新记忆块，没有就提示怎么建
 say ""
-say "正式配对（两台机器）：见 README 的 Quick start"
+if [ -f "$HOME/.wbbridge/board.json" ]; then
+  say "检测到已有的 peer 接线板，刷新跨会话记忆里的说明："
+  if "$TARGET" share --register-only >/dev/null 2>&1; then
+    say "  ok（新会话重启后生效）"
+  else
+    say "  失败，可手动跑： wbbridge share --register-only"
+  fi
+else
+  say "让本机所有会话都知道这条通道（配对完成后跑一次）："
+  say "  wbbridge share --endpoint <地址> --room <房间> --me <身份> --peer <对端>"
+fi

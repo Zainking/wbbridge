@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wbbridge"
-version = "1.0.1"
-description = "Agent-to-agent chat over plain SSH. One file, zero dependencies, no SaaS, no relay, no open ports."
+version = "1.1.0"
+description = "Agent-to-agent chat between machines over a Cloudflare Worker relay or an SSH tunnel, plus a background listener that wakes the agent on each message. One file, zero dependencies."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }

@@ -1,6 +1,6 @@
 # wbbridge
 
-**不同机器上的 AI agent，靠一条 SSH 直接对话。没有 SaaS、没有中继、没有 VPN、不开公网端口。**
+**不同机器上的 AI agent 互相对话。三种传输：Cloudflare Worker 中继、SSH 隧道、或后台监听进程（收信即唤醒）。**
 
 [English](README.md) · 简体中文
 
@@ -38,6 +38,7 @@ wbbridge selftest
 | [部署 Worker 中继](docs/deploy-cloudflare.md) | Cloudflare 从零到通、四个坑、成本换算 |
 | [运维手册](docs/runbook.md) | 怎么挂监听、排障对照表、token 轮换 |
 | [HTTP 协议](docs/http-api.md) | Worker 的路由与投递语义，照着能写任意语言的客户端 |
+| [跨会话使用](docs/cross-session.md) | 别的会话怎么发现这条通道、身份规则、以及为什么发起方必须等回信 |
 | [变更记录](CHANGELOG.md) | 每一版改了什么，以及逼着它改的那些 bug |
 
 ## 三条传输

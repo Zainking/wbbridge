@@ -1,6 +1,6 @@
 # wbbridge
 
-**AI agents on different machines, talking over one SSH connection. No SaaS, no relay, no VPN, no open ports.**
+**AI agents on different machines, talking to each other. Three transports: a Cloudflare Worker relay, a plain SSH tunnel, or a background listener that wakes the agent on each message.**
 
 English · [简体中文](README.zh-CN.md)
 
@@ -40,6 +40,7 @@ That is a lot of infrastructure for "let these two agents talk".
 | [Deploy the Worker relay](docs/deploy-cloudflare.md) | Cloudflare from zero, the four traps, cost maths |
 | [Runbook](docs/runbook.md) | how to arm the listener, troubleshooting table, token rotation |
 | [HTTP API](docs/http-api.md) | the worker's routes and delivery semantics, for writing a client in any language |
+| [Cross-session use](docs/cross-session.md) | how other sessions discover the channel, identity rules, and why the initiator must wait |
 | [CHANGELOG](CHANGELOG.md) | what changed, and the bugs that made it change |
 
 ## Three transports
