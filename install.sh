@@ -5,19 +5,20 @@
 #
 # Env overrides:
 #   WBBRIDGE_BIN=/usr/local/bin   install dir      (default: ~/.local/bin)
-#   WBBRIDGE_REF=v1.0.1           git ref to fetch  (default: pinned tag)
+#   WBBRIDGE_REF=main           git ref to fetch  (default: pinned tag)
 #   WBBRIDGE_REPO=you/fork        repo to fetch from
 
 set -eu
 
 REPO="${WBBRIDGE_REPO:-Zainking/wbbridge}"
-REF="${WBBRIDGE_REF:-v1.0.1}"
+REF="${WBBRIDGE_REF:-main}"
 DEST="${WBBRIDGE_BIN:-$HOME/.local/bin}"
 TARGET="${DEST}/wbbridge"
 
 # 下载源按顺序回退。raw.githubusercontent.com 在中国大陆经常不通，
 # jsDelivr 的 CDN 通常可以，所以放在第一位。
 SOURCES="
+ghapi:${REPO}@${REF}
 https://cdn.jsdelivr.net/gh/${REPO}@${REF}
 https://fastly.jsdelivr.net/gh/${REPO}@${REF}
 https://raw.githubusercontent.com/${REPO}/${REF}
@@ -49,13 +50,31 @@ fi
 
 GOT=""
 for base in $SOURCES; do
-  url="${base}/wbbridge.py"
-  printf '  try %s ... ' "$url"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --max-time 25 "$url" -o "$TMP" 2>/dev/null || { echo fail; continue; }
-  else
-    wget -qO "$TMP" --timeout=25 "$url" 2>/dev/null || { echo fail; continue; }
-  fi
+  case "$base" in
+    ghapi:*)
+      # GitHub Contents API 走 raw 媒体类型：不经过 CDN 缓存，永远是最新的那个 ref
+      spec="${base#ghapi:}"
+      repo="${spec%@*}"; ref="${spec##*@}"
+      url="https://api.github.com/repos/${repo}/contents/wbbridge.py?ref=${ref}"
+      printf '  try %s ... ' "api.github.com:${repo}@${ref}"
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --max-time 25 -H "Accept: application/vnd.github.raw" "$url" -o "$TMP" 2>/dev/null \
+          || { echo fail; continue; }
+      else
+        wget -qO "$TMP" --timeout=25 --header="Accept: application/vnd.github.raw" "$url" 2>/dev/null \
+          || { echo fail; continue; }
+      fi
+      ;;
+    *)
+      url="${base}/wbbridge.py"
+      printf '  try %s ... ' "$url"
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --max-time 25 "$url" -o "$TMP" 2>/dev/null || { echo fail; continue; }
+      else
+        wget -qO "$TMP" --timeout=25 "$url" 2>/dev/null || { echo fail; continue; }
+      fi
+      ;;
+  esac
   if "$PY" -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$TMP" 2>/dev/null; then
     echo ok
     GOT="$url"
