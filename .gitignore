@@ -9,3 +9,4 @@ messages.jsonl
 peers.json
 *.log
 *.pid
+wrangler.prod.toml

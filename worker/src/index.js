@@ -10,6 +10,10 @@
 //   POST /r/:room/recv     {token, me, since, timeout}      -> {msgs, cursor}
 //   POST /r/:room/history  {token, me, limit}               -> {msgs}
 //   POST /r/:room/peers    {token, me}                      -> {peers}
+//   POST /r/:room/blob_meta {token, me, id, put?}           -> {meta}       （put 时写入元信息）
+//   POST /r/:room/blob_put  {token, me, id, idx, data}      -> {ok}
+//   POST /r/:room/blob_get  {token, me, id, idx}            -> {data}
+//   POST /r/:room/blob_del  {token, me, id}                 -> {deleted}
 //
 // 鉴权：环境变量 HUB_TOKEN（wrangler secret put HUB_TOKEN）。
 // 房间隔离靠 DO，不靠 token —— 同一个 token 能进所有房间，需要分权请再拆。
@@ -20,7 +24,7 @@ function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), { status, headers: JSON_HEADERS });
 }
 
-const MAX_ROOMS_PATH = /^\/r\/([A-Za-z0-9_-]{1,64})\/(hello|send|recv|history|peers)$/;
+const MAX_ROOMS_PATH = /^\/r\/([A-Za-z0-9_-]{1,64})\/(hello|send|recv|history|peers|blob_put|blob_get|blob_meta|blob_del)$/;
 
 export default {
   async fetch(request, env, ctx) {
@@ -135,6 +139,71 @@ export class Room {
         cursor: this.cursors[me] || since,
         peers: this.peerList(),
       });
+    }
+
+    // ---- 文件分块（blob）----
+    // 单个值 128 KiB 上限，所以客户端按 64 KiB 原始字节 = ~87 KiB base64 切块。
+    // 块存在 b:<id>:<idx>，元信息在 b:<id>，与消息的 m: 前缀互不干扰。
+    if (op === 'blob_put' || op === 'blob_get' || op === 'blob_meta' || op === 'blob_del') {
+      const id = String(body.id || '');
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return json({ ok: false, error: 'bad id' }, 400);
+
+      if (op === 'blob_put') {
+        const idx = Number(body.idx);
+        if (!Number.isInteger(idx) || idx < 0 || idx > 4096) {
+          return json({ ok: false, error: 'bad idx' }, 400);
+        }
+        const data = String(body.data || '');
+        if (!data) return json({ ok: false, error: 'empty chunk' }, 400);
+        if (data.length > 128 * 1024) return json({ ok: false, error: 'chunk too big' }, 413);
+        await this.state.storage.put(`b:${id}:${idx}`, data);
+        return json({ ok: true, id, idx });
+      }
+
+      if (op === 'blob_meta') {
+        if (body.put && typeof body.put === 'object') {
+          const m = body.put;
+          const size = Number(m.size) || 0;
+          const chunks = Number(m.chunks) || 0;
+          if (size > 200 * 1024 * 1024) return json({ ok: false, error: 'file too large' }, 413);
+          if (!Number.isInteger(chunks) || chunks < 0 || chunks > 4096) {
+            return json({ ok: false, error: 'bad chunks' }, 400);
+          }
+          const meta = {
+            id,
+            name: String(m.name || 'file').slice(0, 200),
+            size,
+            chunks,
+            sha256: String(m.sha256 || '').slice(0, 80),
+            from: me,
+            ts: Date.now(),
+          };
+          await this.state.storage.put(`b:${id}`, meta);
+          return json({ ok: true, meta });
+        }
+        const meta = await this.state.storage.get(`b:${id}`);
+        if (!meta) return json({ ok: false, error: 'no such blob' }, 404);
+        return json({ ok: true, meta });
+      }
+
+      if (op === 'blob_get') {
+        const idx = Number(body.idx);
+        if (!Number.isInteger(idx) || idx < 0 || idx > 4096) {
+          return json({ ok: false, error: 'bad idx' }, 400);
+        }
+        const data = await this.state.storage.get(`b:${id}:${idx}`);
+        if (data === undefined) return json({ ok: false, error: 'no such chunk' }, 404);
+        return json({ ok: true, id, idx, data });
+      }
+
+      if (op === 'blob_del') {
+        const meta = await this.state.storage.get(`b:${id}`);
+        const keys = [`b:${id}`];
+        const n = meta && meta.chunks ? meta.chunks : 4097;
+        for (let i = 0; i < n; i++) keys.push(`b:${id}:${i}`);
+        await this.state.storage.delete(keys);
+        return json({ ok: true, deleted: true });
+      }
     }
 
     if (op === 'history') {

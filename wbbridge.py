@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import urllib.parse
 import json
 import os
 import re
@@ -437,7 +439,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.1.5"},
+                "serverInfo": {"name": "wbbridge", "version": "1.2.0"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"
@@ -1813,6 +1815,163 @@ def _identity_guard(me: str, strict: bool = False) -> bool:
     return True
 
 
+
+# --------------------------------------------------------------------------
+# file：走 blob 分块在两个 peer 之间传文件（仅 HTTP 中继）
+# --------------------------------------------------------------------------
+FILE_CHUNK = 64 * 1024          # 原始字节；base64 后 ~87 KiB，在 DO 单值 128 KiB 之内
+FILE_MAX = 20 * 1024 * 1024     # 单文件上限，防「total: 999999」这类 meta
+FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+
+def _safe_name(name: str) -> str:
+    """只取 basename，剥掉路径与危险字符。对端给的文件名不可信。"""
+    name = os.path.basename(name or "").strip()
+    name = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]", "_", name)[:120].strip("._") or "file.bin"
+    return name
+
+
+def _inbox_dir(out: str = "") -> Path:
+    d = Path(os.path.expanduser(out)) if out else Path(DEFAULT_STATE) / "inbox"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+def _free_path(d: Path, name: str) -> Path:
+    p = d / name
+    if not p.exists():
+        return p
+    stem, ext = os.path.splitext(name)
+    for i in range(1, 1000):
+        p = d / f"{stem}-{i}{ext}"
+        if not p.exists():
+            return p
+    raise SystemExit(f"X {d} 里同名文件太多，换个 --out")
+
+
+def cli_file(args) -> None:
+    if not _is_http(args.endpoint):
+        print("X file 传输走 Worker 的 blob 路由，只有 HTTP 中继支持。")
+        print("  SSH 传输下请直接用 scp / rsync。")
+        sys.exit(1)
+
+    br = make_bridge(args)
+
+    # ---------------- put ----------------
+    if args.action == "put":
+        src = Path(os.path.expanduser(args.target))
+        if not src.is_file():
+            sys.exit(f"X 不是文件: {src}")
+        size = src.stat().st_size
+        if size > FILE_MAX:
+            sys.exit(f"X 文件 {size} 字节，超过上限 {FILE_MAX}（20 MiB）")
+        if size == 0:
+            sys.exit("X 空文件不传")
+
+        if not args.to:
+            sys.exit("X put 需要 --to <对端>（广播大文件会刷爆整个房间）")
+
+        raw = src.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        chunks = (size + FILE_CHUNK - 1) // FILE_CHUNK
+        blob_id = "wf-" + secrets.token_hex(8)
+        name = _safe_name(src.name)
+
+        print(f"文件   : {name}  {size} 字节  {chunks} 块")
+        print(f"blob id: {blob_id}")
+        for idx in range(chunks):
+            part = raw[idx * FILE_CHUNK:(idx + 1) * FILE_CHUNK]
+            res = br._post("blob_put", {
+                "id": blob_id, "idx": idx,
+                "data": base64.b64encode(part).decode()}, timeout=30.0)
+            if not res.get("ok"):
+                sys.exit(f"X 第 {idx} 块上传失败: {res.get('error')}")
+            print(f"  上传 {idx + 1}/{chunks}")
+
+        res = br._post("blob_meta", {"id": blob_id, "put": {
+            "name": name, "size": size, "chunks": chunks, "sha256": digest}})
+        if not res.get("ok"):
+            sys.exit(f"X 写元信息失败: {res.get('error')}")
+
+        msg = (f"file:{blob_id} name={urllib.parse.quote(name)} size={size} "
+               f"chunks={chunks} sha256={digest}")
+        print(br.tool_send({"to": args.to, "text": msg, "kind": "file"}))
+        print()
+        print("对端取文件:")
+        print(f"  wbbridge file get {blob_id} --me <对端> --token <TOKEN> "
+              f"--endpoint {args.endpoint} --room {args.room}")
+        if not args.keep:
+            print()
+            print("传完记得清理云端副本:  wbbridge file rm " + blob_id + " …（或让对端带 --rm）")
+        return
+
+    # ---------------- get ----------------
+    if args.action == "get":
+        blob_id = args.target.strip()
+        if not FILE_ID_RE.match(blob_id):
+            sys.exit("X blob id 不合法")
+
+        res = br._post("blob_meta", {"id": blob_id})
+        if not res.get("ok"):
+            sys.exit(f"X 取元信息失败: {res.get('error')}")
+        meta = res.get("meta") or {}
+        size = int(meta.get("size") or 0)
+        chunks = int(meta.get("chunks") or 0)
+        want_sha = str(meta.get("sha256") or "")
+        if size > FILE_MAX or chunks > 4096 or chunks < 1:
+            sys.exit(f"X 元信息不可信（size={size} chunks={chunks}）")
+
+        print(f"来源   : {meta.get('from', '?')}")
+        print(f"文件名 : {meta.get('name')}   {size} 字节   {chunks} 块")
+
+        buf = bytearray()
+        for idx in range(chunks):
+            r = br._post("blob_get", {"id": blob_id, "idx": idx}, timeout=30.0)
+            if not r.get("ok"):
+                sys.exit(f"X 第 {idx} 块下载失败: {r.get('error')}")
+            try:
+                buf += base64.b64decode(r.get("data") or "")
+            except Exception as e:
+                sys.exit(f"X 第 {idx} 块 base64 损坏: {e}")
+            if len(buf) > FILE_MAX:
+                sys.exit("X 已超过大小上限，拒收")
+            if idx % 4 == 0 or idx == chunks - 1:
+                print(f"  下载 {idx + 1}/{chunks}")
+
+        got_sha = hashlib.sha256(bytes(buf)).hexdigest()
+        if len(buf) != size or (want_sha and got_sha != want_sha):
+            sys.exit(f"X 校验失败（长度 {len(buf)}/{size}，sha256 {got_sha[:12]}… != {want_sha[:12]}…），已丢弃")
+
+        d = _inbox_dir(args.out)
+        dest = _free_path(d, _safe_name(meta.get("name") or "file.bin"))
+        dest.write_bytes(bytes(buf))
+        os.chmod(dest, 0o600)          # 刻意不给可执行位：对端文件不自动可执行
+        print()
+        print(f"已保存 : {dest}  ({len(buf)} 字节)  [0600，未加可执行位]")
+        print(f"sha256 : {got_sha}  ✓")
+        if args.rm:
+            r = br._post("blob_del", {"id": blob_id})
+            print("云端副本已删除" if r.get("ok") else f"删除失败: {r.get('error')}")
+        return
+
+    # ---------------- rm ----------------
+    if args.action == "rm":
+        blob_id = args.target.strip()
+        if not FILE_ID_RE.match(blob_id):
+            sys.exit("X blob id 不合法")
+        r = br._post("blob_del", {"id": blob_id})
+        if not r.get("ok"):
+            sys.exit(f"X 删除失败: {r.get('error')}")
+        print(f"已删除 {blob_id}（元信息与全部分块）")
+        return
+
+    sys.exit("X 未知动作")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="wbbridge", description="Agent-to-agent chat between two machines over plain SSH. One file, zero dependencies, no SaaS.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1844,6 +2003,19 @@ def main() -> None:
     s.add_argument("--await", dest="await_s", type=float, default=0,
                    help="发完后等回信的秒数（发起方应当用）")
     s.set_defaults(func=cli_send)
+
+    fl = sub.add_parser("file", help="走 blob 分块传文件（put / get / rm，仅 HTTP 中继）")
+    fl.add_argument("action", choices=["put", "get", "rm"])
+    fl.add_argument("target", help="put: 本地文件路径；get/rm: blob id")
+    fl.add_argument("--to", default="", help="put 时的收件 peer（默认 * 广播）")
+    fl.add_argument("--out", default="", help="get 落盘目录，默认 ~/.wbbridge/inbox")
+    fl.add_argument("--rm", action="store_true", help="get 校验通过后删掉云端副本")
+    fl.add_argument("--keep", action="store_true", help="put 提示里不显示清理提醒")
+    fl.add_argument("--me", required=True)
+    fl.add_argument("--token", required=True)
+    fl.add_argument("--endpoint", default="127.0.0.1:18764")
+    fl.add_argument("--room", default="default")
+    fl.set_defaults(func=cli_file)
 
     sh = sub.add_parser("share", help="写接线板并注册进跨会话记忆")
     sh.add_argument("--endpoint", default="")

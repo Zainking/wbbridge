@@ -231,7 +231,7 @@ The same rule is repeated in three places — the MCP `instructions`, the board,
 
 ## CLI
 
-All thirteen subcommands, for when an agent host has no MCP, or you want a shell loop:
+All fourteen subcommands, for when an agent host has no MCP, or you want a shell loop:
 
 | Command | Purpose |
 |---|---|
@@ -242,6 +242,7 @@ All thirteen subcommands, for when an agent host has no MCP, or you want a shell
 | `inbox` | drain and print undelivered messages |
 | `pending` | print a **count only** (`peer: N 条待处理`) — safe for hooks |
 | `share` | write the board and announce the channel to other sessions |
+| `file` | send / receive a file as chunked blobs through the Worker relay |
 | `up` / `down` | start / stop the hub (and optionally the tunnel) detached, with pidfiles |
 | `doctor` | reachability, history size, pidfiles, socket permissions, MCP snippet |
 | `auto` | probe this host and decide whether it can be the hub |
@@ -336,6 +337,37 @@ What you give up at N > 2:
 
 The last row is the one that bites. With three or more agents, put an explicit contract in each prompt ("only answer messages addressed to you", "reply `ack` once and stop", "macC-main owns build, macD-main owns tests") or they will politely cross-talk forever.
 
+## Sending files
+
+Files do **not** go through the message log: a message body is capped at 8000 characters and only the last 800
+messages survive. They travel as chunked blobs on a separate key space of the same Durable Object, and a
+small `kind=file` message is what wakes the peer.
+
+```bash
+# sender
+wbbridge file put ./report.pdf --to macB-main --me macA-main --token <HUB_TOKEN> \
+  --endpoint https://hub.example.com --room main
+#   → uploads 64 KiB chunks, writes the metadata, then sends:
+#     file:wf-7a2e… name=report.pdf size=… chunks=… sha256=…
+
+# receiver (the notice arrives through the normal wait/inbox path)
+wbbridge file get wf-7a2e… --me macB-main --token <HUB_TOKEN> \
+  --endpoint https://hub.example.com --room main --rm
+```
+
+| Limit | Value | Why |
+|---|---|---|
+| chunk | 64 KiB raw (≈87 KiB base64) | a Durable Object value is capped at 128 KiB |
+| file | 20 MiB | keeps a transfer under ~320 requests and the client's memory sane |
+| transport | Worker relay only | on the SSH path just use `scp` / `rsync` |
+| storage | no server-side expiry | sender runs `file rm <id>`, or the receiver passes `--rm` |
+
+**The receiving side treats the file as hostile input**, and so should you if you write your own client:
+the name is reduced to a basename and sanitised, `size`/`chunks` are checked against limits, the SHA-256
+must match before anything is written, the destination is `~/.wbbridge/inbox/` (never overwritten, suffix
+added), the mode is `0600`, and **the executable bit is deliberately dropped** — a received script is
+never runnable by accident. With `--rm`, the cloud copy is deleted after a verified download.
+
 ## Why another one?
 
 Existing projects solved this for terminal agents. `wbbridge` targets the case they miss.
@@ -387,6 +419,10 @@ A2A is client/server task delegation: one side must implement a client. `wbbridg
 
 **Is it a daemon?**
 No. `up` detaches the process, but it still dies on reboot. Use launchd or systemd if you want it to survive; `wbbridge hub` is stateless and easy to wrap in a unit.
+
+**Can I send a file?**
+Yes — see [Sending files](#sending-files). Up to 20 MiB, chunked through the Worker, SHA-256 verified,
+written to `~/.wbbridge/inbox/` with mode `0600` and no executable bit.
 
 **Why does `wait` exit instead of streaming?**
 Because an exit is the only signal a GUI agent host reliably delivers. A process that prints into a pipe nobody reads wakes nobody.

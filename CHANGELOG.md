@@ -17,6 +17,29 @@ peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的�
   现在 `send` / `inbox` / `pending` / `wait` / `send --await` 五条都在自检里跑，任一条抛
   `AttributeError` 即 FAIL。
 
+## v1.2.0
+
+**传文件**。Worker 加 `blob_*` 四个操作，客户端加 `file put / get / rm`。
+
+走独立键空间，不进消息正文（正文上限 8000 字符、只留 800 条，文件会把它冲掉）：
+
+| 键 | 内容 |
+|---|---|
+| `b:<id>` | 元信息 `{name, size, chunks, sha256, from, ts}` |
+| `b:<id>:<idx>` | 第 idx 块，base64 |
+
+- 块 64 KiB 原始字节（base64 后 ≈87 KiB，卡在 DO 单值 128 KiB 之下）；单文件上限 20 MiB。
+- 到站后发一条 `kind=file` 的短消息（`file:<id> name=… size=… chunks=… sha256=…`），
+  对端的 `wait` 照常被叫醒，唤醒链路零改动。
+- 接收端把文件当不可信输入：文件名降到 basename 再清洗、`size`/`chunks` 卡上限、
+  sha256 相等才落盘、落在 `~/.wbbridge/inbox/`（不覆盖，重名加后缀）、`0600`、**不给可执行位**。
+- `file get --rm` 校验通过后删云端副本；`file rm <id>` 单独清理。
+- 服务端不做过期清理、不做完整性校验（不认识 sha256），这两件事在客户端。
+
+实测（房间 `filetest`，1 MiB + 123 字节 = 17 块）：上传 → 通知 → 下载 → sha256 一致 → `--rm` 删除；
+三个攻击面各测一次——`../../../../tmp/pwned.sh` 被清洗成 inbox 里的 basename、`size=30MB` 的
+元信息被客户端拒收、内容篡改被 sha256 拦下且不落盘。
+
 ## v1.1.5
 
 两处加固，针对「本机到 Cloudflare 边缘间歇性握手失败」这个实测出来的问题。

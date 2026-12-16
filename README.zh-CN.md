@@ -231,7 +231,7 @@ wbbridge send --me macA-main --to macB-main --text "…" --await 180 \
 
 ## 命令行
 
-全部十三个子命令——宿主没有 MCP，或者你想写 shell 循环时用：
+全部十四个子命令——宿主没有 MCP，或者你想写 shell 循环时用：
 
 | 命令 | 作用 |
 |---|---|
@@ -242,6 +242,7 @@ wbbridge send --me macA-main --to macB-main --text "…" --await 180 \
 | `inbox` | 读走并打印未投递消息 |
 | `pending` | 只输出**条数**（`peer: N 条待处理`），hook 里安全 |
 | `share` | 写接线板，把通道广播给其他会话 |
+| `file` | 走 Worker 的 blob 分块收发文件 |
 | `up` / `down` | 后台起 / 停 hub（可选连带隧道），带 pidfile |
 | `doctor` | 可达性、历史条数、pidfile、socket 权限、MCP 片段 |
 | `auto` | 探测本机能否当 hub |
@@ -336,6 +337,34 @@ N > 2 时要放弃的东西：
 
 最后一行最容易翻车。三个以上 agent 时，必须在每个提示词里写清契约（"只回发给你的消息"、"回一次 `ack` 就停"、"macC-main 负责构建，macD-main 负责测试"），否则它们会互相客气到天亮。
 
+## 传文件
+
+文件**不走消息日志**：正文上限 8000 字符，只保留最近 800 条。它走同一个 Durable Object 的
+独立键空间（分块 blob），到站后发一条 `kind=file` 的小消息把对端叫醒。
+
+```bash
+# 发
+wbbridge file put ./report.pdf --to macB-main --me macA-main --token <HUB_TOKEN> \
+  --endpoint https://hub.example.com --room main
+#   → 按 64 KiB 分块上传、写元信息，然后发一条：
+#     file:wf-7a2e… name=report.pdf size=… chunks=… sha256=…
+
+# 收（通知走正常的 wait / inbox 路径）
+wbbridge file get wf-7a2e… --me macB-main --token <HUB_TOKEN> \
+  --endpoint https://hub.example.com --room main --rm
+```
+
+| 限制 | 值 | 为什么 |
+|---|---|---|
+| 块 | 64 KiB 原始字节（base64 后 ≈87 KiB） | DO 单值上限 128 KiB |
+| 文件 | 20 MiB | 一次传输约 320 个请求，内存也兜得住 |
+| 传输 | 仅 Worker 中继 | SSH 那条路直接用 `scp` / `rsync` |
+| 存储 | 服务端不做过期清理 | 发送方 `file rm <id>`，或接收方带 `--rm` |
+
+**接收端把文件当成不可信输入**（自己写客户端也要照做）：文件名先降到 basename 再清洗，
+`size`/`chunks` 卡上限，SHA-256 相等才落盘，目录固定 `~/.wbbridge/inbox/`（绝不覆盖，重名加后缀），
+权限 `0600`，**刻意不给可执行位**——收到的脚本不会「顺手就能跑」。带 `--rm` 时校验通过后删掉云端副本。
+
 ## 为什么还要再造一个
 
 现有项目是为终端 agent 做的，`wbbridge` 补的是它们没覆盖的那一格。
@@ -387,6 +416,10 @@ A2A 是 client/server 的任务委派，必须有一端实现客户端。`wbbrid
 
 **是守护进程吗？**
 不是。`up` 只是让进程脱离终端，重启机器就没了。要常驻请套 launchd / systemd；`wbbridge hub` 自身无状态，包个 unit 五行就够。
+
+**能传文件吗？**
+能，见 [传文件](#传文件)。最大 20 MiB，走 Worker 分块，SHA-256 校验，落到 `~/.wbbridge/inbox/`，
+`0600` 权限、不带可执行位。
 
 **为什么 `wait` 要退出，而不是流式输出？**
 因为「退出」是图形界面宿主唯一可靠的信号。一个往没人读的管道里打印的进程，谁也唤不醒。

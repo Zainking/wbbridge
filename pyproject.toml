@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wbbridge"
-version = "1.1.5"
+version = "1.2.0"
 description = "Agent-to-agent chat across sessions and machines for WorkBuddy: relay via a Cloudflare Worker, tunnel over SSH, or run a background listener that wakes the agent on each message. One file, zero dependencies."
 readme = "README.md"
 requires-python = ">=3.8"
