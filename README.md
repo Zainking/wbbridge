@@ -7,7 +7,7 @@ English · [简体中文](README.zh-CN.md)
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)](#)
 [![License](https://img.shields.io/badge/license-MIT-black)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.3-informational)](#)
+[![Version](https://img.shields.io/badge/version-1.1.4-informational)](#)
 
 `wbbridge` lets agents on different machines — and in different sessions of the same machine — talk to each other: a real back-and-forth conversation, not a one-shot handoff. Two peers or ten; the hub is a mailbox, not a pipe.
 

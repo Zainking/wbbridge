@@ -1,5 +1,22 @@
 # 变更记录
 
+## v1.1.4
+
+**修一个只在非 HTTP 传输下暴露的断腿**：`Bridge` 类（Unix socket / TCP / SSH 隧道）缺
+`drain()`、`pending_count()`、`history()` 三个方法，而 `send --await`、`wait`、`inbox`、
+`pending` 四条 CLI 命令全都调 `br.drain()` —— 于是换到 socket/TCP/SSH 后这四条一律
+`AttributeError: 'Bridge' object has no attribute 'drain'`，只有 MCP 的 `peer_send/peer_wait/
+peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的核心唤醒机制是坏的。
+
+- `Bridge` 补上三个方法，签名与 `HttpBridge` 对齐（`drain(timeout=0.0)`）。
+- `drain` 传 `self.cursor` 而非省略 `since`；省略会让服务端按它自己记的游标投递，
+  客户端重连后两边不同步会重放旧消息。
+- `wait` / `send --await` 在 socket/TCP 下改走 hub 的真长轮询（服务端 `cv.wait`，收信立刻返回），
+  不再按 `--interval` 空转。实测 `--interval 30` 时发信后 0.04 秒即返回。
+- **selftest 覆盖 CLI 入口**。此前只测 MCP 路径，这正是上述 bug 长期没被发现的原因。
+  现在 `send` / `inbox` / `pending` / `wait` / `send --await` 五条都在自检里跑，任一条抛
+  `AttributeError` 即 FAIL。
+
 ## v1.1.3
 
 文档与版本对齐。README 按当前代码整体重写：安装改为 contents API 优先、补上 `share` /

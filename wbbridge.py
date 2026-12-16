@@ -374,6 +374,31 @@ class Bridge:
             return "（当前无 peer 在线）"
         return "\n".join(f"{k}: idle {v['idle_s']}s" for k, v in peers.items())
 
+    # -- CLI 需要的统一接口（与 HttpBridge 同名同义）-----------------------
+    def drain(self, timeout: float = 0.0) -> list:
+        """取走所有未投递消息并推进游标（socket/TCP 版）。
+
+        timeout=0 立即返回；给正数则走 hub 的真长轮询，等到有信或超时才返回。
+        传 self.cursor 而不是省略 since：省略等于让服务端按它替我记的游标投递，
+        那条路在客户端重连后与服务端不同步，会把旧消息重放一遍。
+        """
+        self.connect()
+        r = self.call({"op": "recv", "token": self.token, "me": self.me,
+                       "since": self.cursor, "timeout": max(0.0, float(timeout))},
+                      timeout=max(20.0, float(timeout) * 2 + 10))
+        if not r.get("ok"):
+            raise RuntimeError(r.get("error") or "recv 失败")
+        self.cursor = int(r.get("cursor") or self.cursor)
+        return r.get("msgs") or []
+
+    def pending_count(self) -> int:
+        return len(self.drain())
+
+    def history(self, limit: int = 1) -> dict:
+        self.connect()
+        return self.call({"op": "history", "token": self.token, "me": self.me,
+                          "limit": int(limit)}, timeout=20)
+
 
 def serve_mcp(args) -> None:
     _identity_guard(args.me, strict=False)
@@ -412,7 +437,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.1.3"},
+                "serverInfo": {"name": "wbbridge", "version": "1.1.4"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"
@@ -469,15 +494,23 @@ def cli_send(args) -> None:
     if args.await_s:
         print(f"等待回信（最多 {args.await_s:.0f} 秒）…")
         deadline = time.time() + float(args.await_s)
-        while time.time() < deadline:
-            msgs = br.drain()
+        long_poll = not _is_http(args.endpoint)
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                print("（超时，没等到回信）")
+                sys.exit(3)
+            try:
+                msgs = br.drain(timeout=min(left, 30.0)) if long_poll else br.drain()
+            except Exception as e:
+                print(f"等待失败: {type(e).__name__}: {e}", file=sys.stderr)
+                sys.exit(1)
             if msgs:
                 for m in msgs:
                     print(f"seq={m['seq']} [{m['kind']}] from {m['from']}: {m['text']}")
                 return
-            time.sleep(max(1.0, min(3.0, args.await_s / 20)))
-        print("（超时，没等到回信）")
-        sys.exit(3)
+            if not long_poll:
+                time.sleep(max(0.6, min(3.0, args.await_s / 20)))
 
 
 def cli_pending(args) -> None:
@@ -570,6 +603,70 @@ def cli_selftest(args) -> None:
 
         for p in (a, b):
             p.terminate()
+
+        # ---- CLI 路径：MCP 之外的第二套入口，必须同样被覆盖 ----
+        # 这里曾经漏测，导致 Bridge 缺 drain() 时 send --await / wait / inbox /
+        # pending 四条命令在 socket/TCP 传输下全部 AttributeError 而没人发现。
+        cli_ep = f"127.0.0.1:{port}"
+        cli_base = [sys.executable, here]
+
+        def cli(*argv, timeout=25):
+            return subprocess.run(cli_base + list(argv) + ["--token", token,
+                                                          "--endpoint", cli_ep],
+                                  capture_output=True, text=True, timeout=timeout)
+
+        r = cli("send", "--me", "wb-cli-a", "--to", "wb-cli-b", "--text", "cli ping")
+        print(f"  cli send    -> {r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip()[:80]}")
+        if "已投递" not in r.stdout:
+            failures.append(f"cli send 失败: {r.stderr.strip()[:120]}")
+
+        r = cli("inbox", "--me", "wb-cli-b")
+        print(f"  cli inbox   -> {r.stdout.strip().splitlines()[0] if r.stdout.strip() else r.stderr.strip()[:80]}")
+        if "cli ping" not in r.stdout:
+            failures.append(f"cli inbox 没读到消息: {r.stderr.strip()[:120]}")
+        if "AttributeError" in r.stderr or "AttributeError" in r.stdout:
+            failures.append("cli inbox 抛 AttributeError（drain 缺失）")
+
+        r = cli("pending", "--me", "wb-cli-b")
+        print(f"  cli pending -> {r.stdout.strip() or r.stderr.strip()[:80]}")
+        if "AttributeError" in r.stdout or "AttributeError" in r.stderr:
+            failures.append("cli pending 抛 AttributeError（drain 缺失）")
+
+        # wait：后台起，另一侧发一条，应当立刻返回并退出 0
+        w = subprocess.Popen(cli_base + ["wait", "--me", "wb-cli-b", "--timeout", "20",
+                                         "--interval", "1", "--token", token,
+                                         "--endpoint", cli_ep],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1.5)
+        cli("send", "--me", "wb-cli-a", "--to", "wb-cli-b", "--text", "wake up")
+        try:
+            out, errout = w.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            w.kill()
+            out, errout = "", "wait 超时未返回"
+        print(f"  cli wait    -> exit={w.returncode} {out.strip()[:60] or errout.strip()[:80]}")
+        if w.returncode != 0 or "wake up" not in out:
+            failures.append(f"cli wait 没被唤醒: exit={w.returncode} err={errout.strip()[:120]}")
+        if "AttributeError" in errout:
+            failures.append("cli wait 抛 AttributeError（drain 缺失）")
+
+        # send --await：发一条，对端用 CLI 回一条，应当等到
+        reply = subprocess.Popen(cli_base + ["wait", "--me", "wb-cli-b", "--timeout", "20",
+                                             "--interval", "1", "--token", token,
+                                             "--endpoint", cli_ep],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1.5)
+        # 用一个线程在 2 秒后以 wb-cli-b 身份回信
+        def _reply():
+            time.sleep(2.0)
+            cli("send", "--me", "wb-cli-b", "--to", "wb-cli-a", "--text", "cli pong")
+        threading.Thread(target=_reply, daemon=True).start()
+        r = cli("send", "--me", "wb-cli-a", "--to", "wb-cli-b", "--text", "await test",
+                "--await", "15", timeout=30)
+        print(f"  cli --await -> exit={r.returncode} {r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip()[:80]}")
+        if r.returncode != 0 or "cli pong" not in r.stdout:
+            failures.append(f"cli send --await 没等到回信: exit={r.returncode} {r.stderr.strip()[:120]}")
+        reply.terminate()
     finally:
         hub.terminate()
         hub.wait(timeout=5)
@@ -579,7 +676,7 @@ def cli_selftest(args) -> None:
         for f in failures:
             print(f"  - {f}")
         sys.exit(1)
-    print("\nPASS —— 两端消息双向互通，离线游标与长轮询正常")
+    print("\nPASS —— MCP 与 CLI 两条入口都通，双向收发、离线游标、长轮询与唤醒正常")
 
 
 
@@ -1305,8 +1402,12 @@ class HttpBridge:
             return "（当前无 peer 在线）"
         return "\n".join(f"{k}: idle {v['idle_s']}s" for k, v in peers.items())
 
-    def drain(self) -> list:
-        """取走所有未投递消息并推进游标（HTTP 版）。"""
+    def drain(self, timeout: float = 0.0) -> list:
+        """取走所有未投递消息并推进游标（HTTP 版）。
+
+        Worker 有 wall-clock 限制，做不了服务端长轮询，所以 timeout 参数在这里
+        只是接口对齐用的占位：非零也不阻塞，由调用方自己 sleep 轮询。
+        """
         self.connect()
         # 不传 since：让服务端按它替我记的游标投递，否则每次都从 0 重放全部历史
         res = self._post("recv", {})
@@ -1358,13 +1459,21 @@ def cli_wait(args) -> None:
     这是「对话里的常驻服务」用的：后台跑它，收到信时进程退出，
     宿主会拿到一个完成通知，于是能把 agent 叫回来处理。
     超时退出是为了让调用方能自己重启它，避免进程永远挂着没人管。
+
+    socket/TCP 传输走 hub 的真长轮询（服务端 cv.wait，收信立刻返回），
+    不按 --interval 空转；HTTP 那边的 Worker 有 wall-clock 限制，只能短轮询。
     """
     _identity_guard(args.me, strict=True)
     br = make_bridge(args)
+    long_poll = not _is_http(args.endpoint)
     deadline = time.time() + args.timeout
-    while time.time() < deadline:
+    while True:
+        left = deadline - time.time()
+        if left <= 0:
+            sys.exit(3)
         try:
-            msgs = br.drain()
+            # 长轮询：一次阻塞到 min(剩余时间, 30s)；短轮询：立即返回后自己睡
+            msgs = br.drain(timeout=min(left, 30.0)) if long_poll else br.drain()
         except Exception as e:
             print(f"连接失败: {type(e).__name__}: {e}", file=sys.stderr)
             time.sleep(args.interval * 2)
@@ -1373,8 +1482,8 @@ def cli_wait(args) -> None:
             for m in msgs:
                 print(f"seq={m['seq']} [{m['kind']}] from {m['from']} -> {m.get('to','*')}: {m['text']}")
             return
-        time.sleep(args.interval)
-    sys.exit(3)
+        if not long_poll:
+            time.sleep(args.interval)
 
 
 

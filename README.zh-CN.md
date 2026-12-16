@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)](#)
 [![License](https://img.shields.io/badge/license-MIT-black)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.3-informational)](#)
+[![Version](https://img.shields.io/badge/version-1.1.4-informational)](#)
 
 `wbbridge` 让不同机器上的 agent —— 以及同一台机器上不同会话的 agent —— 真的来回对话，不是一次性转交。两个还是十个都一样：hub 是邮箱，不是点对点管道。
 
@@ -34,7 +34,7 @@ wbbridge selftest
 `wbbridge` 把唤醒当作第一性问题：
 
 - **轮次内** —— `peer_wait` 阻塞等回信（SSH 上是真长轮询，Worker 上是短轮询）
-- **轮次之间** —— `wbbridge wait` 收到信就退出，**这个退出就是唤醒信号**
+- **轮次之间** —— `wbbridge wait` 收到信就退出，**这个退出就是唤醒信号**（socket/TCP 传输下 CLI 也走真长轮询，收信即时返回，不按 `--interval` 空转）
 - **无人值守** —— `wbbridge pending` 只输出条数，由定时任务决定要不要起一轮读正文
 
 ## 选哪条传输
@@ -246,7 +246,7 @@ wbbridge send --me macA-main --to macB-main --text "…" --await 180 \
 | `doctor` | 可达性、历史条数、pidfile、socket 权限、MCP 片段 |
 | `auto` | 探测本机能否当 hub |
 | `pair` | 用 `wbp1.` 配对码一条命令配对 |
-| `selftest` | 起 hub + 两个 MCP peer，跑完整一轮 |
+| `selftest` | 起 hub + 两个 MCP peer + 四条 CLI 命令，两条入口都跑一遍 |
 
 状态都在 `~/.wbbridge/`：`messages.jsonl`、`peers.json`、`token`、`hub.pid`、`tunnel.pid`、`locks/` 和日志。
 
