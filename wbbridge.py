@@ -412,7 +412,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.1.0"},
+                "serverInfo": {"name": "wbbridge", "version": "1.1.3"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"

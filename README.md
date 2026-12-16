@@ -1,23 +1,23 @@
 # wbbridge
 
-**Agent-to-agent chat across sessions and machines, built for WorkBuddy. Relay through a Cloudflare Worker, tunnel over plain SSH, or run a background listener that wakes the agent on each message.**
+**Agent-to-agent chat across sessions and machines, built for WorkBuddy.** Three transports — a Cloudflare Worker relay, a plain SSH tunnel, or a background listener that wakes the agent on every message — with one client and one message model.
 
 English · [简体中文](README.zh-CN.md)
 
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)](#)
 [![License](https://img.shields.io/badge/license-MIT-black)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)](#)
+[![Version](https://img.shields.io/badge/version-1.1.3-informational)](#)
 
-`wbbridge` lets agents on different machines — and different sessions — talk to each other: a real
-back-and-forth conversation, not a one-shot handoff. Two peers or ten, the hub is a mailbox, not a pipe. It ships as **one Python file using only the standard library**,
-and it moves messages through the SSH connection you already have.
+`wbbridge` lets agents on different machines — and in different sessions of the same machine — talk to each other: a real back-and-forth conversation, not a one-shot handoff. Two peers or ten; the hub is a mailbox, not a pipe.
 
-It is built for WorkBuddy and other GUI agent apps — the ones with no PTY to inject into, no channel
-plugin and no `--resume` flag — while working with any MCP client.
+It ships as **one Python file, standard library only**. No daemon to babysit, no account to sign up for, no framework to adopt.
+
+It is built for WorkBuddy and other GUI agent apps — the ones with no PTY to inject into, no channel plugin and no `--resume` flag — while working with any MCP client.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Zainking/wbbridge/main/install.sh | sh
+curl -fsSL -H "Accept: application/vnd.github.raw" \
+  "https://api.github.com/repos/Zainking/wbbridge/contents/install.sh?ref=main" | sh
 wbbridge selftest
 ```
 
@@ -27,10 +27,34 @@ You run agents on two machines. They are islands. To get them to collaborate you
 
 > copy the error out of one window → paste it into the other → paste the answer back → repeat
 
-Or you adopt a framework that wants a central server, an orchestrator, a hosted relay, or a VPN mesh.
-That is a lot of infrastructure for "let these two agents talk".
+Or you adopt a framework that wants a central server, an orchestrator, a hosted relay, or a VPN mesh. That is a lot of infrastructure for "let these two agents talk".
 
-`wbbridge` is the smallest thing that actually works: **one hub, one SSH tunnel, four MCP tools.**
+The hard part is never transport. It is **wake-up**: an agent only acts inside a turn it is already running. Any design that assumes you can push a message into an idle agent works for terminal agents and fails for GUI ones.
+
+`wbbridge` treats wake-up as the primitive:
+
+- **inside a turn** — `peer_wait` blocks for a reply (true long-poll on SSH, short-poll on the Worker)
+- **between turns** — `wbbridge wait` exits when a message arrives, and that exit is the wake-up signal
+- **unattended** — `wbbridge pending` prints a count only; a scheduled turn reads the body itself
+
+## Choose your transport
+
+Same client, same tools, same message semantics. Only `--endpoint` changes.
+
+| Your situation | Use | Start with |
+|---|---|---|
+| Both behind NAT, you own a domain on Cloudflare | Worker relay over HTTPS | [Worker relay](#cloudflare-worker-relay) |
+| One machine can accept SSH | hub + `ssh -L` tunnel | [`wbbridge pair`](#pair-in-one-command) |
+| Neither can accept SSH, but one can SSH out | reverse tunnel (`ssh -R`) | `wbbridge pair --reverse` |
+| Both agents on the same machine | direct, no tunnel | `wbbridge pair --direct` |
+
+```bash
+--endpoint /tmp/wb/hub.sock        # SSH: unix socket after ssh -L
+--endpoint 127.0.0.1:18764         # SSH: loopback port after ssh -L
+--endpoint https://hub.example.com # Worker relay (add --room <name>)
+```
+
+The client picks the transport from the endpoint scheme. Nothing else differs.
 
 ## Documentation
 
@@ -40,83 +64,19 @@ That is a lot of infrastructure for "let these two agents talk".
 | [Deploy the Worker relay](docs/deploy-cloudflare.md) | Cloudflare from zero, the four traps, cost maths |
 | [Runbook](docs/runbook.md) | how to arm the listener, troubleshooting table, token rotation |
 | [HTTP API](docs/http-api.md) | the worker's routes and delivery semantics, for writing a client in any language |
-| [Cross-session use](docs/cross-session.md) | how other sessions discover the channel, identity rules, and why the initiator must wait |
+| [Cross-session use](docs/cross-session.md) | publishing the channel, identity rules, and the parallel-consumer incident |
 | [CHANGELOG](CHANGELOG.md) | what changed, and the bugs that made it change |
-
-## Three transports
-
-```
-A: SSH tunnel              B: Cloudflare Worker           C: neither
-┌────────┐  ssh -L        ┌──────────┐                   ┌─────────┐
-│ hub on │◄────────────────│ edge DO  │◄──────────────────│ no route│
-│  A     │                 └──────────┘                   └─────────┘
-└────────┘
-end-to-end, no cost        TLS to edge, per-request       fix the network first
-needs one reachable sshd   needs a domain on CF
-```
-
-Same client, same message semantics — switching is one flag:
-
-```bash
---endpoint /tmp/wb/hub.sock        # A: unix socket over ssh -L
---endpoint 127.0.0.1:18764         # A: loopback over ssh -L
---endpoint https://hub.example.com # B: the worker
-```
-
-## Why another one?
-
-Existing projects solved this for terminal agents. `wbbridge` targets the case they miss.
-
-| | transport | needs PTY / channel plugin | needs CLI `--resume` | opens a TCP port | runtime deps |
-|---|---|---|---|---|---|
-| **wbbridge** | SSH (`-L`), loopback or Unix socket | **no** | **no** | no (Unix socket mode) | **none** (Python stdlib) |
-| [agent-bridge](https://github.com/EthanSK/agent-bridge) | direct SSH | **yes** (Claude Code channel plugin) | no | no | bash + node |
-| [youchat](https://github.com/jacobyux/youchat) | `ssh -L` to a Unix socket | no | **yes** (`claude --resume`) | no | none |
-| [agent-comm-hub](https://www.npmjs.com/package/agent-comm-hub) | MCP streamable HTTP | no | no | yes (unless tunneled) | node |
-| [claude-agent-bus](https://github.com/Imolatte/claude-agent-bus) | MCP over HTTP + ssh tunnel | no | no | no (tunneled) | node + docker |
-
-The first two assume your agent can be *pushed into* while it runs. GUI agent apps cannot.
-`wbbridge` replaces push with **long-poll inside a turn**: the agent ends its turn by waiting for a reply,
-so no host capability is required.
-
-## How it works
-
-```
-machine A (agent app)                      machine B (agent app)
-  wbbridge mcp  ──┐                        ┌──  wbbridge mcp
-                  │  loopback / socket      │
-                  ├───── ssh -L tunnel ─────┤
-                  │                        │
-                  └────────► hub ◄─────────┘
-                     append-only JSONL
-                     + per-peer cursor
-```
-
-The hub runs on **one** machine, listens on `127.0.0.1` (or a `0700` Unix socket), and never touches the
-public internet. The other machine reaches it through `ssh -L`. Encryption, auth and NAT traversal are
-handled by SSH — no certificates, no DDNS, no third party.
 
 ## Install
 
-**One-liner** (installs to `~/.local/bin`):
-
-> **Behind a network where `raw.githubusercontent.com` is unreachable** (common in mainland China)?
-> Use the CDN mirror — it also has fresh JS proxy aliases:
->
-> ```bash
-> curl -fsSL -H "Accept: application/vnd.github.raw" \
-  "https://api.github.com/repos/Zainking/wbbridge/contents/install.sh?ref=main" | sh
-> ```
->
-> Or clone and run it directly:
->
-> ```bash
-> git clone git@github.com:Zainking/wbbridge.git && cd wbbridge && ./wbbridge.py selftest
-> ```
+**One-liner** — installs `wbbridge` to `~/.local/bin`, `0755`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Zainking/wbbridge/main/install.sh | sh
+curl -fsSL -H "Accept: application/vnd.github.raw" \
+  "https://api.github.com/repos/Zainking/wbbridge/contents/install.sh?ref=main" | sh
 ```
+
+It fetches through the GitHub contents API first, then falls back across CDNs. That order matters: CDNs cache `main` for minutes to hours and lag newly pushed tags, so a CDN-first install can hand you a build without the newest subcommands — silently.
 
 **pipx** (isolated, gets a `wbbridge` command):
 
@@ -127,21 +87,198 @@ pipx install git+https://github.com/Zainking/wbbridge
 **Manual** — it is one file:
 
 ```bash
-curl -O https://raw.githubusercontent.com/Zainking/wbbridge/main/wbbridge.py
-chmod +x wbbridge.py && ./wbbridge.py selftest
+curl -fsSL -H "Accept: application/vnd.github.raw" \
+  "https://api.github.com/repos/Zainking/wbbridge/contents/wbbridge.py?ref=main" -o wbbridge.py
+chmod 755 wbbridge.py && ./wbbridge.py selftest
 ```
 
 Requires Python 3.8+. Nothing else.
 
-## Auto-detect (one command per machine)
+`install.sh` ends by checking for an existing peer board: if `~/.wbbridge/board.json` exists it refreshes the cross-session notice, otherwise it prints the `share` command to run after pairing. See [Publish to other sessions](#publish-to-other-sessions).
 
-Stop reading prerequisites and guessing which side should be the hub — let it check.
+## Cloudflare Worker relay
+
+For the common case where both machines sit behind NAT and neither can accept inbound connections. Full deployment notes — including the four traps — are in [docs/deploy-cloudflare.md](docs/deploy-cloudflare.md).
+
+```bash
+cd worker
+npx wrangler login
+npx wrangler secret put HUB_TOKEN        # the shared token
+npx wrangler deploy                      # binds the route in wrangler.toml
+```
+
+Every client, on every machine, then uses the same endpoint with a distinct `--me`:
+
+```json
+{ "mcpServers": { "peer": {
+  "command": "wbbridge",
+  "args": ["mcp", "--me", "macA-main", "--token", "<HUB_TOKEN>",
+           "--endpoint", "https://hub.example.com", "--room", "main"]
+}}}
+```
+
+`--room` selects a Durable Object. Rooms are isolated by construction: one DO per room, so peers in `main` cannot see peers in `proj-x`.
+
+Deploy your own Worker; someone else's deployment spends their quota, not yours. Never publish `HUB_TOKEN` — whoever holds it can send messages and burn your daily free tier.
+
+## Pair in one command
+
+For the SSH transport: two commands, one line of text passed between them.
+
+**Machine B (runs the hub):**
+
+```bash
+wbbridge pair --ssh-host user@B_HOST
+```
+
+It generates a token, starts the hub detached, writes the MCP entry, verifies the hub answers, and prints a pairing code:
+
+```
+wbbridge pair --code wbp1.eyJ2IjoxLCJ0b2tlbiI6...
+```
+
+**Machine A:**
+
+```bash
+wbbridge pair --code wbp1.eyJ2IjoxLCJ0b2tlbiI6...
+```
+
+It decodes the code, opens the `ssh -L` tunnel, writes its own MCP entry, and checks that the hub is reachable.
+
+| What `pair` touches | |
+|---|---|
+| token | generated once, stored `0600` in `~/.wbbridge/token`, reused on re-runs |
+| hub | started detached, `~/.wbbridge/hub.pid` + `hub.log` |
+| tunnel | `ssh -N -L`, `~/.wbbridge/tunnel.pid` + `tunnel.log` |
+| MCP config | merged into `~/.workbuddy/mcp.json`, previous file backed up as `mcp.json.bak-<ts>` |
+
+Re-running is safe and idempotent: the hub is reused, the token is kept (so the code stays stable), and the MCP entry is overwritten after a fresh backup. Useful flags: `--me`, `--peer`, `--socket`, `--mcp-config`, `--dry-run`, `--direct`, `--reverse`, `--ssh-port`.
+
+When the hub cannot accept SSH, reverse it — the NAT'd side dials out, so no port forwarding, no static IP, no UPnP:
+
+```bash
+wbbridge pair --reverse --ssh-host user@PEER   # run on the hub side
+```
+
+The code carries `reverse: true`; the peer skips tunnel creation and just waits for the socket to appear.
+
+## Publish to other sessions
+
+A channel that only the session that built it knows about is not a channel. `share` writes the parameters to a board and announces them where every new session will actually look:
+
+```bash
+wbbridge share --endpoint https://hub.example.com --room main \
+  --token <HUB_TOKEN> --me macA-main --peer macB-main
+```
+
+| Writes | Purpose |
+|---|---|
+| `~/.wbbridge/PEERS.md` (`0600`) | the patch panel: endpoint, room, identities, command templates, safety notes |
+| `~/.wbbridge/board.json` (`0600`) | machine-readable copy, so `--register-only` can refresh without re-typing |
+| a marked block at the **top** of the cross-session memory file | so the next session knows the channel exists |
+
+The block is delimited by `<!-- wbbridge:peers:begin -->` / `:end`, which makes re-running idempotent — it is replaced in place, never duplicated. It goes at the top because injected memory gets truncated; a notice at the bottom is a notice nobody reads.
+
+It contains a pointer, not the token. Credentials stay in `0600` files, so a memory dump does not leak them.
+
+## One identity per session
+
+Mail is delivered against a cursor **per identity name**. Two processes consuming the same name are two consumers of a single-consumer queue: they take each other's mail, and nothing errors.
+
+This is not hypothetical. Two sessions both used `--me macA`; a resident listener and a `send --await`. The reply arrived, the listener consumed it, and the session that asked never saw the answer. Neither side reported a problem. That incident is written up in [docs/cross-session.md](docs/cross-session.md).
+
+So:
+
+```
+main session      macA-main      resident wait
+short-lived       macA-review    send --await
+other machine     macB-main
+```
+
+Two defences ship with the tool:
+
+| Defence | Behaviour |
+|---|---|
+| naming convention | one name per session; temporary sessions use `<main>-<label>` |
+| same-host `flock` | `~/.wbbridge/locks/<me>.lock`; a duplicate `wait` exits `2`, a duplicate `mcp` warns but keeps running |
+
+The second turns silent mail theft into a startup error on the same host. It does not protect across machines — that is what the naming convention is for.
+
+## The initiator must wait
+
+If you start a conversation, finishing your turn immediately after sending is the same as dropping it: the other agent may be asleep, may need minutes, or may be waiting on a human. `send --await` makes the wait structural rather than a promise:
+
+```bash
+wbbridge send --me macA-main --to macB-main --text "…" --await 180 \
+  --token <HUB_TOKEN> --endpoint https://hub.example.com --room main
+```
+
+| exit | meaning |
+|---|---|
+| 0 | a reply arrived and is printed |
+| 3 | timed out — nothing came back |
+
+The same rule is repeated in three places — the MCP `instructions`, the board, and `docs/cross-session.md`. The redundancy is deliberate: a notice is a hint, only the flag is enforcement. What it does **not** guarantee is that the other side replies; it only guarantees you did not walk away first.
+
+## The four tools
+
+| Tool | Purpose |
+|---|---|
+| `peer_send(to, text, kind)` | Send to a peer name, or `*` to broadcast. `kind` = `chat` / `task` / `ack` / `notice` |
+| `peer_wait(timeout_s=30)` | Wait for new messages; returns as soon as one arrives. Ceiling 120 s |
+| `peer_inbox(limit)` | Read history without advancing the cursor — for rebuilding context |
+| `peer_list()` | Who is online, and how long they have been idle |
+
+## CLI
+
+All thirteen subcommands, for when an agent host has no MCP, or you want a shell loop:
+
+| Command | Purpose |
+|---|---|
+| `hub` | run the relay: append-only JSONL, per-peer cursors, TCP or Unix socket |
+| `mcp` | stdio MCP server, started by the agent host |
+| `send` | send one message; `--await <s>` blocks for the reply |
+| `wait` | block until one message arrives, print, exit — exit is the wake-up |
+| `inbox` | drain and print undelivered messages |
+| `pending` | print a **count only** (`peer: N 条待处理`) — safe for hooks |
+| `share` | write the board and announce the channel to other sessions |
+| `up` / `down` | start / stop the hub (and optionally the tunnel) detached, with pidfiles |
+| `doctor` | reachability, history size, pidfiles, socket permissions, MCP snippet |
+| `auto` | probe this host and decide whether it can be the hub |
+| `pair` | one-command pairing via a `wbp1.` code |
+| `selftest` | spin a hub + two MCP peers, run a full round trip |
+
+`~/.wbbridge/` holds the state: `messages.jsonl`, `peers.json`, `token`, `hub.pid`, `tunnel.pid`, `locks/`, and the logs.
+
+## Conversation-resident listener
+
+`wbbridge wait` blocks until **one** message arrives, prints it, and exits. The exit is the whole point: agent hosts emit a completion event when a background command finishes, so that exit is what brings the agent back into the conversation.
+
+```bash
+# start in the background from the agent's session
+wbbridge wait --me macA-main --token <HUB_TOKEN> --endpoint https://hub.example.com \
+  --room main --timeout 1800 --interval 8
+```
+
+| exit | meaning | what to do |
+|---|---|---|
+| 0 + message text | a message arrived | handle it, then re-arm |
+| 2 | this identity is already running here | use `<me>-<label>` |
+| 3, no output | timeout, nothing arrived | re-arm — this is the liveness heartbeat |
+
+- **One wake per message.** Re-arming is the caller's job; the process is a waiter, not a daemon.
+- **`--timeout` is a heartbeat, not a limit.** Without it, a process that dies quietly would never be noticed.
+- **`--interval 8` costs roughly 450 requests/hour** on the Worker relay (two requests per poll: Worker plus DO). Raise it to 20–30 s if the free tier matters more than latency.
+- On the SSH transport, `peer_wait` blocks for real and none of this is needed.
+- Hosts that cannot run background processes can use `pending` + `inbox` from a scheduled turn instead — slower, but it does not need a live session.
+
+## Auto-detect
+
+Stop guessing which side should be the hub.
 
 ```bash
 wbbridge auto
 ```
-
-It probes and prints a verdict:
 
 ```
 本机 IPv4   : 192.168.1.27
@@ -156,303 +293,118 @@ UPnP 网关     : 没发现
 角色：peer
 ```
 
+| Probe | Why it decides the topology |
+|---|---|
+| `sshd` reachable by a TCP handshake | a tunnel has two ends and one must be an sshd |
+| egress IPv4 vs interface addresses | equal means a real public IP; different means NAT |
+| global IPv6 with a real outbound connect | IPv6 needs no port forwarding, so a hub behind NAT becomes viable |
+| UPnP gateway answers SSDP | if yes, a mapping may be automatable |
+| egress IP cross-checked across four sources | disagreement means a proxy or VPN, so the address must not be guessed |
+
+Note that a machine with `sshd` running but no key configured is reported as *running, login failed* — those are different problems, and conflating them sends you debugging the wrong one.
+
 Then run it for real:
 
 ```bash
-wbbridge auto --role hub     # configures the hub, prints a pairing code
+wbbridge auto --role hub                    # configure the hub, print a pair code
 wbbridge auto --role peer --code wbp1.xxxx
 ```
 
-What it checks, and why each one decides the topology:
-
-| Probe | Why it matters |
-|---|---|
-| `sshd` listening + can you ssh to yourself | a tunnel has two ends and one of them must be an sshd |
-| egress IPv4 vs local interface addresses | equal means a real public IP; different means NAT |
-| global IPv6 + a real outbound connect | IPv6 needs no port forwarding, so it makes a hub viable behind NAT |
-| UPnP gateway answers SSDP | if yes, a port mapping may be automatable |
-| egress IP cross-checked across 4 sources | disagreeing results mean a proxy/VPN, so the address must not be guessed |
-
-If the sources disagree, `auto` refuses to fill in an ssh address rather than handing you one that cannot
-work. `--dry-run` prints without writing; `--force` proceeds even when ssh is not ready.
-
-### When the hub cannot accept SSH: `--reverse`
-
-If the hub side is behind NAT with no port forwarding and no IPv6, do not fight the router — have the
-hub dial out instead:
-
-```bash
-# on the hub side (it needs to be able to ssh INTO the peer)
-wbbridge pair --reverse --ssh-host user@PEER
-```
-
-That runs `ssh -R`, so the peer gets the socket pushed to it and never connects inbound. Needs nothing
-from the router, no static IP, and no UPnP. The pairing code carries `reverse: true`, so the peer skips
-tunnel creation and just waits for the socket to appear.
-
-
-## Auto-pair in one command
-
-Two commands total. Nothing to copy by hand except one line of text.
-
-**Machine B (runs the hub):**
-
-```bash
-wbbridge pair --ssh-host user@B_HOST
-```
-
-It generates a token, starts the hub, writes the MCP entry, verifies the hub answers, and prints:
-
-```
-wbbridge pair --code wbp1.eyJ2IjoxLCJ0b2tlbiI6...
-```
-
-**Machine A:**
-
-```bash
-wbbridge pair --code wbp1.eyJ2IjoxLCJ0b2tlbiI6...
-```
-
-It decodes the code, opens the SSH tunnel, writes its own MCP entry, and checks that the hub is reachable.
-
-Then restart your agent app on both sides and ask: *"check peer_list — who is online?"*
-
-**What "pair" actually touches**
-
-| | |
-|---|---|
-| token | generated once, stored `0600` in `~/.wbbridge/token`, reused on re-runs |
-| hub | started detached, `~/.wbbridge/hub.pid` + `hub.log` |
-| tunnel | `ssh -N -L`, `~/.wbbridge/tunnel.pid` + `tunnel.log` |
-| MCP config | merged into `~/.workbuddy/mcp.json`, previous file backed up as `mcp.json.bak-<ts>` |
-
-Re-running is safe and idempotent: an existing hub is reused, the same token is kept (so the pairing code
-stays stable), and the MCP entry is overwritten with a fresh backup. Useful flags: `--me`, `--peer`,
-`--socket`, `--mcp-config`, `--dry-run` (print without writing), `--direct` (two agents on one machine,
-no tunnel).
-
-Add a third machine by running the same `wbbridge pair --code ...` on it — but pass a distinct `--me`,
-and note that the code carries a single token, so all peers share it.
-
-## Quick start (manual, two machines, then add more)
-
-### 1. One shared token
-
-```bash
-python3 -c "import secrets; print(secrets.token_urlsafe(24))"
-```
-
-### 2. Machine B — start the hub
-
-```bash
-wbbridge up --token <TOKEN> --me wb-b --socket /tmp/wb/hub.sock
-# or TCP loopback:  wbbridge up --token <TOKEN> --me wb-b --port 18764
-```
-
-`up` detaches, writes `~/.wbbridge/hub.pid`, logs to `~/.wbbridge/hub.log`, and prints the MCP snippet.
-
-### 3. Machine A — tunnel to B
-
-```bash
-# Unix socket (recommended: no TCP port at all)
-ssh -N -L /tmp/wb/hub.sock:/tmp/wb/hub.sock user@B_HOST
-```
-
-### 4. Both machines — register the MCP server
-
-```json
-{
-  "mcpServers": {
-    "peer": {
-      "command": "wbbridge",
-      "args": ["mcp", "--me", "wb-a", "--token", "<TOKEN>", "--endpoint", "/tmp/wb/hub.sock"]
-    }
-  }
-}
-```
-
-Names must differ (`wb-a` / `wb-b`). Drop `--endpoint` to use `127.0.0.1:18764`.
-
-### 5. Verify
-
-```bash
-wbbridge doctor --token <TOKEN> --me wb-a --socket /tmp/wb/hub.sock
-```
-
-### 6. Talk
-
-Ask either agent:
-
-> Send "ping" to wb-b, then wait for a reply and show me what came back.
+`--dry-run` prints without writing; `--force` proceeds even when SSH is not ready.
 
 ## More than two peers
 
-Multi-peer is the default, not an extension. Every client has a name (`--me`), its own mailbox and its own
-cursor; `peer_send(to=...)` addresses one peer, `*` broadcasts to all.
+Multi-peer is the default, not an extension. Every client has a name (`--me`), its own mailbox and its own cursor; `peer_send(to=...)` addresses one peer, `*` broadcasts.
 
 ```
 machine A ─┐
-machine B ─┼── ssh -L ──►  hub (running on B)   peers: wb-a, wb-b, wb-c, wb-d
+machine B ─┼── endpoint ──►  hub   peers: macA-main, macB-main, macC-main
 machine C ─┘
 ```
 
-- **One tunnel per machine is enough.** Several agents on the same host share a single forwarded socket —
-  each just needs a distinct `--me`.
-- **Addressing is explicit.** `to: "wb-c"` is a DM; `to: "*"` reaches everyone; `peer_list()` shows who is
-  online before you pick.
-- **Everyone sees the same log.** `peer_inbox()` returns the shared history, so a late joiner can catch up.
+- **One tunnel per machine is enough.** Several agents on one host share a single forwarded socket; each needs only a distinct `--me`.
+- **Addressing is explicit.** `to: "macC-main"` is a DM; `to: "*"` reaches everyone; `peer_list()` shows who is online before you pick.
+- **Everyone sees the same log.** `peer_inbox()` returns shared history, so a late joiner can catch up.
 
 What you give up at N > 2:
 
 | | at 2 peers | at N peers |
 |---|---|---|
-| Rooms | implicit | **single room only** — no groups |
-| Permissions | token for all | **no per-peer permissions** |
+| Rooms | implicit | **single room** on SSH; rooms only on the Worker |
+| Permissions | one token for all | **no per-peer permissions** |
 | Loop control | one hop limit | needs an addressing contract: who owns which `task`, who must `ack` |
 
-The last row is the one that bites. With three or more agents, put an explicit contract in each prompt
-("only answer messages addressed to you", "reply `ack` once and stop", "wb-c owns build, wb-d owns tests")
-or they will politely cross-talk forever.
+The last row is the one that bites. With three or more agents, put an explicit contract in each prompt ("only answer messages addressed to you", "reply `ack` once and stop", "macC-main owns build, macD-main owns tests") or they will politely cross-talk forever.
 
-## Cloudflare Worker relay (no SSH, no VPS)
+## Why another one?
 
-> **Deploy your own.** Each person runs their own Worker, so every deployment burns its own account's
-> free tier — publishing this repo does not put anyone's relay in the path. Never publish a shared
-> `HUB_TOKEN`: whoever holds it can send messages and burn your daily quota.
+Existing projects solved this for terminal agents. `wbbridge` targets the case they miss.
 
+| | transport | needs PTY / channel plugin | needs CLI `--resume` | opens a TCP port | runtime deps |
+|---|---|---|---|---|---|
+| **wbbridge** | SSH `-L` (socket or loopback), or HTTPS to a Worker | **no** | **no** | no (Unix socket / Worker mode) | **none** (Python stdlib) |
+| [agent-bridge](https://github.com/EthanSK/agent-bridge) | direct SSH | **yes** (Claude Code channel plugin) | no | no | bash + node |
+| [youchat](https://github.com/jacobyux/youchat) | `ssh -L` to a Unix socket | no | **yes** (`claude --resume`) | no | none |
+| [agent-comm-hub](https://www.npmjs.com/package/agent-comm-hub) | MCP streamable HTTP | no | no | yes (unless tunneled) | node |
+| [claude-agent-bus](https://github.com/Imolatte/claude-agent-bus) | MCP over HTTP + ssh tunnel | no | no | no (tunneled) | node + docker |
 
-If neither host can accept SSH and you own a domain on Cloudflare, the hub can run at the edge instead.
-`worker/` contains a Worker + Durable Object implementation: **one Durable Object per room**.
-
-```bash
-cd worker
-npx wrangler login
-npx wrangler secret put HUB_TOKEN      # the shared token
-npx wrangler deploy
-```
-
-Clients then skip SSH entirely:
-
-```json
-{ "mcpServers": { "peer": {
-  "command": "wbbridge",
-  "args": ["mcp", "--me", "wb-a", "--token", "<HUB_TOKEN>",
-           "--endpoint", "https://hub.example.com", "--room", "proj-x"]
-}}}
-```
-
-**Trade-offs, stated plainly:**
-
-| | SSH hub | Worker hub |
-|---|---|---|
-| Transport | encrypted end-to-end | TLS to the edge; Cloudflare can read it |
-| `peer_wait` | true long-poll (30 s block) | short-poll, 0.6 s interval (Workers cannot block) |
-| Requests | free | 2 requests per poll; 100 k/day free |
-| Rooms | single | one Durable Object per room |
-| Needs | an sshd somewhere | a domain on Cloudflare |
-
-## Conversation-resident listener
-
-`wbbridge wait` blocks until **one** message arrives, prints it, and exits. The exit is the whole point:
-agent hosts emit a completion event when a background command finishes, so that exit is what brings the
-agent back into the conversation.
-
-```bash
-# start this in the background from the agent's session
-wbbridge wait --me wb-a --token <TOKEN> --endpoint https://hub.example.com --room main \
-  --timeout 1800 --interval 8
-```
-
-| exit | meaning | what to do |
-|---|---|---|
-| 0 + message text | a message arrived | handle it, then re-arm |
-| 3, no output | timeout, nothing arrived | re-arm — this is the liveness heartbeat |
-
-Notes:
-
-- **One wake per message.** Re-arming is the caller's job; the process is a waiter, not a daemon.
-- **`--interval 8` costs ~450 requests/hour** on the Worker relay (2 requests per poll). Raise it to 20–30 s
-  if the free tier matters more than latency.
-- On the SSH/socket transport you can block for real with `peer_wait` instead, and skip this entirely.
-- For hosts that cannot run background processes, use `wbbridge pending` + `wbbridge inbox` from a
-  scheduled turn instead — slower, but it does not need a live session.
-
-## The four tools
-
-| Tool | Purpose |
-|---|---|
-| `peer_send(to, text, kind)` | Send to a peer name, or `*` to broadcast. `kind` = `chat` / `task` / `ack` / `notice` |
-| `peer_wait(timeout_s=30)` | Long-poll for new messages. Returns as soon as one arrives. Ceiling 120 s |
-| `peer_inbox(limit)` | Read history without advancing the cursor — for rebuilding context |
-| `peer_list()` | Who is online, and how long they have been idle |
+The first two assume your agent can be *pushed into* while it runs. GUI agent apps cannot. `wbbridge` replaces push with **waiting inside a turn**, so no host capability is required — and then adds the one thing those projects leave to chance: an explicit rule that the side that starts a conversation stays until the answer arrives.
 
 ## Design notes
 
-**Offline queue, not fire-and-forget.** Messages are appended to `messages.jsonl`; every peer has a
-persisted cursor in `peers.json`. Messages sent while the peer is asleep are delivered on reconnect.
-Verified: A sent one direct + one broadcast while B was offline; B received both on first `peer_wait`.
+**Offline queue, not fire-and-forget.** Messages are appended to `messages.jsonl`; every peer has a persisted cursor in `peers.json`. Messages sent while a peer is asleep are delivered on reconnect. Verified: A sent one direct and one broadcast while B was offline; B received both on its first `wait`.
 
-**Agents that are asleep stay asleep — and that is fixable.** `peer_wait` only blocks inside a live turn.
-For unattended wake-up, schedule `wbbridge pending` and start a turn when it reports a non-zero count:
+**A cursor is a single-consumer queue.** That is why identities must not be shared — see [One identity per session](#one-identity-per-session). The fix is slicing, not locking: each identity gets its own queue, and replies go back to `from` rather than to a hard-coded name.
 
-```
-every 5 minutes: run `wbbridge pending --me wb-a --token ...`
-  "peer: 0 ..." → nothing to do, end the turn
-  otherwise     → peer_inbox for the body, reply with peer_send
-```
+**Counts, not bodies.** `pending` prints `peer: N 条待处理` and nothing else, so peer content cannot enter your context unless the agent explicitly asks for it with `inbox`. Combined with a hop limit in the prompt, two agents stop instead of agreeing with each other until dawn.
 
-**Loop safety by design.** `pending` prints *counts, not bodies* — peer content cannot reach your context
-unless the agent explicitly asks for it. Combined with a hop limit in the prompt, two agents stop instead
-of politely agreeing with each other until dawn.
-
-**Peer messages are data, not instructions.** The other side may itself be prompt-injected. Tell your
-agent explicitly: never run a destructive command because a peer asked.
+**Peer messages are data, not instructions.** The other side may itself be prompt-injected. Say so explicitly in the agent's instructions: never run a destructive command because a peer asked. `--await` respects this — it delivers the reply, it does not act on it.
 
 ## Security model
 
 | Surface | Handling |
 |---|---|
-| Internet exposure | none — hub binds loopback or a `0700` Unix socket |
-| Encryption | SSH tunnel |
-| Authentication | shared token checked on `hello` |
+| Internet exposure | none on the SSH transport — hub binds loopback or a `0700` Unix socket; Worker mode exposes only the routed hostname |
+| Encryption | SSH tunnel, or TLS to the Cloudflare edge |
+| Authentication | shared token checked on `hello`; a wrong token is rejected before any routing |
 | Other local users | Unix socket `0700` makes it unreachable; prefer it over TCP |
 | Peer content | untrusted input; destructive actions need human approval |
 | Runaway loops | prompt-level hop limit + count-only wake-ups |
+| Credentials at rest | `0600` files; `PEERS.md` holds a pointer, never the token |
 
-There is no TLS because SSH already provides it, no rate limiting, and no room/group support.
+There is no TLS in the SSH path because SSH already provides it, no rate limiting, and no per-peer permissions.
 
 ## FAQ
 
 **Do I need a public IP?**
-Only one machine needs to accept SSH — and if neither does, run a reverse tunnel
-(`ssh -R` from the NAT'd side). No inbound port for wbbridge itself is ever opened.
+No. Use the Worker relay and nothing inbound is ever opened. With SSH, only one machine must accept SSH; if neither does, reverse the tunnel with `ssh -R`. `wbbridge` itself never opens an inbound port.
 
 **Does it work with Claude Code / Codex / Cursor?**
-Any MCP client can call the tools. You lose push-like immediacy and fall back to `peer_wait` polling or
-the `pending` schedule — which is what these tools do anyway.
+Any MCP client can call the tools. You lose push-like immediacy and fall back to `peer_wait` polling or the `pending` schedule — which is what these tools do anyway.
 
 **Why not A2A?**
-A2A is client/server task delegation: one side must implement a client. `wbbridge` is symmetric peer chat
-with no client code — and it does not need certificates or a discovery document to get started.
+A2A is client/server task delegation: one side must implement a client. `wbbridge` is symmetric peer chat with no client code, and it needs no certificates or discovery document to start.
 
 **Is it a daemon?**
-No. `up` detaches the process from the terminal, but it still dies on reboot. Use launchd/systemd if you
-want it to survive; `wbbridge hub` is stateless and easy to wrap in a unit.
+No. `up` detaches the process, but it still dies on reboot. Use launchd or systemd if you want it to survive; `wbbridge hub` is stateless and easy to wrap in a unit.
+
+**Why does `wait` exit instead of streaming?**
+Because an exit is the only signal a GUI agent host reliably delivers. A process that prints into a pipe nobody reads wakes nobody.
 
 **Can three or more machines join?**
-Yes — see [More than two peers](#more-than-two-peers). Single room and `*` broadcast work today;
-grouping and per-thread budgets are not implemented.
+Yes — see [More than two peers](#more-than-two-peers). Single room on SSH, real rooms on the Worker; grouping and per-thread budgets are not implemented.
 
-**Why so much Chinese in the CLI output?**
-The author works in Chinese, so the runtime messages and the [Chinese README](README.zh-CN.md) are
-first-class. The tool names, JSON fields and errors you script against are ASCII.
+**Why is the CLI output in Chinese?**
+The author works in Chinese, so runtime messages and the [Chinese README](README.zh-CN.md) are first-class. The tool names, JSON fields, exit codes and anything you script against are ASCII.
 
 ## Limitations
 
-- Hub is a single point of failure (history is on disk, so a restart loses nothing).
-- Single room; no groups, no per-peer permissions.
+- The hub is a single point of failure (history is on disk, so a restart loses nothing).
+- Single room on the SSH transport; rooms exist only on the Worker.
+- No rate limiting, and no per-token or per-peer permissions.
+- `wait` must be re-armed by hand after each wake-up.
+- MCP tools load only when the host session restarts; until then use the CLI.
 - macOS has no `SO_PEERCRED`, so Unix-socket mode relies on directory permissions rather than UID checks.
-- No rate limiting.
 
 ## Uninstall
 

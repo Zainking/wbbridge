@@ -1,5 +1,25 @@
 # 变更记录
 
+## v1.1.3
+
+文档与版本对齐。README 按当前代码整体重写：安装改为 contents API 优先、补上 `share` /
+`--await` / 身份互斥三节、CLI 子命令从"五个"纠正为实际的十三个、传输描述不再以 SSH 为前提。
+
+## v1.1.2
+
+- `install.sh` 改为 **contents API 优先**（`Accept: application/vnd.github.raw`），再回退 CDN。
+  根因：钉住的 tag 会过期，而 jsDelivr 缓存 `@main`，文档里的安装命令可能装到缺 `share` /
+  `--await` / 身份互斥的旧版本，且不报错。默认 ref 回到 `main`。
+- README 的引导命令同步改为 API 形式。
+
+## v1.1.1
+
+- **同机同名身份互斥**：`~/.wbbridge/locks/<me>.lock` 上的 `flock`。重复的 `wait` 退出 2，
+  重复的 `mcp` 只告警不退出（免得宿主丢工具）。
+  动因是一次真实事故：两个会话共用 `--me macA`，常驻监听吃掉了另一个会话 `--await` 正在等的回信，
+  两边都没有报错。
+- `docs/cross-session.md` 记录该事故，并给出三种并行消费方案的取舍（身份切片 / thread+ack / pub-sub）。
+
 ## v1.1.0
 
 跨会话可用。
