@@ -27,6 +27,24 @@ peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的�
   现在 `send` / `inbox` / `pending` / `wait` / `send --await` 五条都在自检里跑，任一条抛
   `AttributeError` 即 FAIL。
 
+## v1.3.0
+
+大文件通道：超过 20 MiB 的文件走 WorkBuddy 资料库。
+
+- `wbbridge file put` 按大小自动分流：≤ 20 MiB 仍走 Worker blob（64 KiB 分块、sha256 校验）；
+  > 20 MiB 改为切块（默认 90 MiB/块，`--part-mib N`）→ 逐块调资料库 CLI 上传
+  （`drive/upload_drive_file.py`）→ 取签名短链（`drive/get_download_link.py`）→
+  发一条 `libfile:v1 id=… name=… size=… sha256=… parts=N urls=…` 的 manifest 消息。
+- `wbbridge file get '<manifest>'` 识别 `libfile:` 前缀：逐块下载拼回 → 校验 sha256 → 落 inbox（0600）。
+  URL 只允许 `https://*.smhshare.com`（防 SSRF），声明大小上限 2 GiB。
+- 新增本地工具 `wbbridge file split <file>` / `merge <dir-or-part>`（`--part-mib`）。
+- 限制：资料库单文件 100 MiB；签名链接约 2 小时有效；资料库无删除 API，上传的分块需手动清理；
+  分块清单在 `~/.wbbridge/…` 不存在，只有 manifest 消息（在房间历史里）。
+- 修复：下载优先用 curl（本机 urllib 到 smhshare 挂起；curl 1.9 s 下完 8 MiB）。
+
+实测：21 MiB 文件 → 3 块 × 8 MiB → 3 条短链 → 接收端 `file get '<manifest>'` →
+落盘 sha256 与源一致（c4caa079…）。
+
 ## v1.2.0
 
 **传文件**。Worker 加 `blob_*` 四个操作，客户端加 `file put / get / rm`。

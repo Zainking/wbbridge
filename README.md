@@ -339,9 +339,7 @@ The last row is the one that bites. With three or more agents, put an explicit c
 
 ## Sending files
 
-Files do **not** go through the message log: a message body is capped at 8000 characters and only the last 800
-messages survive. They travel as chunked blobs on a separate key space of the same Durable Object, and a
-small `kind=file` message is what wakes the peer.
+Files do **not** go through the message log: a message body is capped at 8000 characters and only the last 800 messages survive. Two channels, picked automatically by size: **up to 20 MiB** a file travels as chunked blobs on a separate key space of the same Durable Object; **above that** it is split and uploaded to the WorkBuddy library, and only short-lived download links go through the message log. Either way the wake-up is a small `kind=file` message.
 
 ```bash
 # sender
@@ -367,6 +365,28 @@ the name is reduced to a basename and sanitised, `size`/`chunks` are checked aga
 must match before anything is written, the destination is `~/.wbbridge/inbox/` (never overwritten, suffix
 added), the mode is `0600`, and **the executable bit is deliberately dropped** — a received script is
 never runnable by accident. With `--rm`, the cloud copy is deleted after a verified download.
+
+### Large files (> 20 MiB) — WorkBuddy library
+
+```bash
+# sender: split into parts (default 90 MiB), upload each part to the library,
+# get short-lived links, then send one manifest message
+wbbridge file put ./big.tar.gz --to macB-main --me macA-main --token <HUB_TOKEN> \
+  --endpoint https://hub.example.com --room main
+#   -> libfile:v1 id=lf-... name=big.tar.gz size=... sha256=... parts=3 urls=...,...
+
+# receiver: pass the libfile:v1 text (quoted) to file get
+wbbridge file get '<the whole libfile:v1 message>' --me macB-main --token <HUB_TOKEN> \
+  --endpoint https://hub.example.com --room main --out ~/Downloads
+```
+
+| | |
+|---|---|
+| part size | 90 MiB default (`--part-mib N`); the library itself caps a file at 100 MiB |
+| links | signed and short-lived (about 2 hours) — fetch promptly; re-running `put` re-uploads and sends a fresh manifest |
+| allowed hosts | only `https://*.smhshare.com`; any other URL in a manifest is refused |
+| cleanup | the library has no delete API — remove the uploaded parts in WorkBuddy by hand |
+| manual tools | `wbbridge file split <file> --out DIR [--part-mib N]` and `wbbridge file merge <DIR> [--out FILE]` (local, offline) |
 
 ## Why another one?
 
@@ -421,8 +441,7 @@ A2A is client/server task delegation: one side must implement a client. `wbbridg
 No. `up` detaches the process, but it still dies on reboot. Use launchd or systemd if you want it to survive; `wbbridge hub` is stateless and easy to wrap in a unit.
 
 **Can I send a file?**
-Yes — see [Sending files](#sending-files). Up to 20 MiB, chunked through the Worker, SHA-256 verified,
-written to `~/.wbbridge/inbox/` with mode `0600` and no executable bit.
+Yes — see [Sending files](#sending-files). Up to 20 MiB: chunked through the Worker. Larger files go to the WorkBuddy library in parts. Either way SHA-256 verified, written to `~/.wbbridge/inbox/` with mode `0600` and no executable bit.
 
 **Why does `wait` exit instead of streaming?**
 Because an exit is the only signal a GUI agent host reliably delivers. A process that prints into a pipe nobody reads wakes nobody.

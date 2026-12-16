@@ -339,8 +339,7 @@ N > 2 时要放弃的东西：
 
 ## 传文件
 
-文件**不走消息日志**：正文上限 8000 字符，只保留最近 800 条。它走同一个 Durable Object 的
-独立键空间（分块 blob），到站后发一条 `kind=file` 的小消息把对端叫醒。
+文件**不走消息日志**：正文上限 8000 字符，只保留最近 800 条。按大小自动分两条通道：**≤ 20 MiB** 走同一个 Durable Object 的独立键空间（分块 blob）；**超过**则切块上传到 WorkBuddy 资料库，消息里只传短期有效的下载链接。到站后照旧发一条 `kind=file` 的小消息把对端叫醒。
 
 ```bash
 # 发
@@ -364,6 +363,27 @@ wbbridge file get wf-7a2e… --me macB-main --token <HUB_TOKEN> \
 **接收端把文件当成不可信输入**（自己写客户端也要照做）：文件名先降到 basename 再清洗，
 `size`/`chunks` 卡上限，SHA-256 相等才落盘，目录固定 `~/.wbbridge/inbox/`（绝不覆盖，重名加后缀），
 权限 `0600`，**刻意不给可执行位**——收到的脚本不会「顺手就能跑」。带 `--rm` 时校验通过后删掉云端副本。
+
+### 大文件（> 20 MiB）—— 走 WorkBuddy 资料库
+
+```bash
+# 发：默认按 90 MiB 切块，逐块传到资料库、取短时签名链，最后发一条 manifest 消息
+wbbridge file put ./big.tar.gz --to macB-main --me macA-main --token <HUB_TOKEN> \
+  --endpoint https://hub.example.com --room main
+#   -> libfile:v1 id=lf-... name=big.tar.gz size=... sha256=... parts=3 urls=...,...
+
+# 收：把整条 libfile:v1 消息（加引号）贴给 file get
+wbbridge file get '<整条 libfile:v1 消息>' --me macB-main --token <HUB_TOKEN> \
+  --endpoint https://hub.example.com --room main --out ~/Downloads
+```
+
+| | |
+|---|---|
+| 块大小 | 默认 90 MiB（`--part-mib N`）；资料库单文件上限 100 MiB |
+| 链接 | 签名、短时有效（约 2 小时）——尽快取；重跑 `put` 会重新上传并发新的 manifest |
+| 允许域名 | 只接受 `https://*.smhshare.com`，manifest 里别的 URL 一律拒绝 |
+| 清理 | 资料库没有删除 API，上传的分块要在 WorkBuddy 里手动删 |
+| 本地工具 | `wbbridge file split <file> --out DIR [--part-mib N]`、`wbbridge file merge <DIR> [--out FILE]`（本地，离线） |
 
 ## 为什么还要再造一个
 
@@ -418,8 +438,7 @@ A2A 是 client/server 的任务委派，必须有一端实现客户端。`wbbrid
 不是。`up` 只是让进程脱离终端，重启机器就没了。要常驻请套 launchd / systemd；`wbbridge hub` 自身无状态，包个 unit 五行就够。
 
 **能传文件吗？**
-能，见 [传文件](#传文件)。最大 20 MiB，走 Worker 分块，SHA-256 校验，落到 `~/.wbbridge/inbox/`，
-`0600` 权限、不带可执行位。
+能，见 [传文件](#传文件)。≤ 20 MiB 走 Worker 分块；更大的走 WorkBuddy 资料库分块上传。两者都 SHA-256 校验、落到 `~/.wbbridge/inbox/`，`0600` 权限、不带可执行位。
 
 **为什么 `wait` 要退出，而不是流式输出？**
 因为「退出」是图形界面宿主唯一可靠的信号。一个往没人读的管道里打印的进程，谁也唤不醒。

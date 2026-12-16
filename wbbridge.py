@@ -439,7 +439,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.2.0"},
+                "serverInfo": {"name": "wbbridge", "version": "1.3.0"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"
@@ -1825,6 +1825,11 @@ def _identity_guard(me: str, strict: bool = False) -> bool:
 FILE_CHUNK = 64 * 1024          # 原始字节；base64 后 ~87 KiB，在 DO 单值 128 KiB 之内
 FILE_MAX = 20 * 1024 * 1024     # 单文件上限，防「total: 999999」这类 meta
 FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+LIB_MANIFEST = "libfile:v1"
+LIB_PART_MAX = 90 * 1024 * 1024
+LIB_REMOTE_MAX = 2 * 1024 * 1024 * 1024
+LIB_UPLOAD = "drive/upload_drive_file.py"
+LIB_LINK = "drive/get_download_link.py"
 
 
 def _safe_name(name: str) -> str:
@@ -1856,7 +1861,293 @@ def _free_path(d: Path, name: str) -> Path:
     raise SystemExit(f"X {d} 里同名文件太多，换个 --out")
 
 
+# --------------------------------------------------------------------------
+# Library channel for large files (WorkBuddy library drive files)
+# --------------------------------------------------------------------------
+def _library_dir():
+    import glob
+    cands = []
+    env = os.environ.get("WBBRIDGE_LIBRARY_DIR", "")
+    if env:
+        cands.append(env)
+    cands.append("/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked"
+                 "/resources/plugins/workbuddy-builtin/skills/library")
+    cands += sorted(glob.glob(os.path.expanduser(
+        "~/.workbuddy/plugins/cache/workbuddy-builtin/*/skills/library")))
+    for c in cands:
+        if c and os.path.isfile(os.path.join(c, LIB_UPLOAD)):
+            return Path(c)
+    return None
+
+
+def _lib_run(lib, script, args, marker, timeout=900):
+    import subprocess
+    r = subprocess.run([sys.executable, str(Path(lib) / script)] + list(args),
+                       capture_output=True, text=True, timeout=timeout)
+    out = (r.stdout or "") + "\n" + (r.stderr or "")
+    m = re.search(marker + r"\s*(\{.*\})", out)
+    if not m:
+        raise RuntimeError("library script failed: " + out.strip()[-300:])
+    return json.loads(m.group(1))
+
+
+def _lib_upload(lib, path):
+    d = _lib_run(lib, LIB_UPLOAD, [str(path)], "KS_DRIVE_UPLOAD_OK")
+    node = d.get("node_block_id") or d.get("node_id")
+    if not node:
+        raise RuntimeError("library returned no node id: " + json.dumps(d))
+    return str(node)
+
+
+def _lib_url_ok(u):
+    try:
+        p = urllib.parse.urlsplit(u)
+    except Exception:
+        return False
+    host = (p.hostname or "").lower()
+    return p.scheme == "https" and host.endswith("smhshare.com")
+
+
+def _lib_link(lib, node_id):
+    d = _lib_run(lib, LIB_LINK, ["--node-id", node_id], "KS_DRIVE_DOWNLOAD")
+    u = d.get("download_url") or ""
+    if not _lib_url_ok(u):
+        raise RuntimeError("library returned a disallowed url: " + u)
+    return u
+
+
+def _lib_manifest(lid, name, size, digest, parts, urls):
+    head = LIB_MANIFEST
+    body = "id=%s name=%s size=%d sha256=%s parts=%d urls=" % (
+        lid, urllib.parse.quote(name), size, digest, parts)
+    return head + " " + body + ",".join(urls)
+
+
+def _lib_parse(text):
+    t = text.strip()
+    if not t.startswith(LIB_MANIFEST):
+        raise ValueError("not a libfile manifest")
+    kv = {}
+    for tok in t.split()[1:]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = v
+    for k in ("id", "name", "size", "sha256", "parts", "urls"):
+        if k not in kv:
+            raise ValueError("manifest missing " + k)
+    size = int(kv["size"])
+    parts = int(kv["parts"])
+    urls = [u for u in kv["urls"].split(",") if u]
+    return {"id": kv["id"], "name": urllib.parse.unquote(kv["name"]),
+            "size": size, "sha256": kv["sha256"], "parts": parts, "urls": urls}
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+def _download_to(url, dest, timeout=600):
+    import shutil
+    import subprocess
+    curl = shutil.which("curl")
+    if curl:
+        r = subprocess.run([curl, "-fsSL", "--max-time", str(timeout), "-o", dest, url],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError("curl failed: " + (r.stderr or "")[:200])
+        return os.path.getsize(dest)
+    import urllib.request
+    req = urllib.request.Request(url, headers={"user-agent": "wbbridge/1.3"})
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
+        n = 0
+        while True:
+            b = r.read(256 * 1024)
+            if not b:
+                break
+            f.write(b)
+            n += len(b)
+    return n
+def _lib_put(args, br, src, size):
+    import shutil
+    import tempfile
+    lib = _library_dir()
+    if lib is None:
+        sys.exit("no WorkBuddy library CLI; set WBBRIDGE_LIBRARY_DIR")
+    digest = _file_sha256(src)
+    part_bytes = (args.part_mib or 90) * 1024 * 1024
+    if part_bytes > LIB_PART_MAX:
+        part_bytes = LIB_PART_MAX
+    parts = (size + part_bytes - 1) // part_bytes
+    if parts > 4096:
+        sys.exit("too many parts")
+    name = _safe_name(src.name)
+    lid = "lf-" + secrets.token_hex(6)
+    print("file:", name, size, "bytes -> library channel,", parts, "part(s)")
+    print("id:", lid)
+    urls = []
+    tmpdir = Path(tempfile.mkdtemp(prefix="wb-lib-"))
+    try:
+        with open(src, "rb") as f:
+            for i in range(parts):
+                part_path = tmpdir / (name + ".part%03d" % (i + 1))
+                remaining = min(part_bytes, size - i * part_bytes)
+                with open(part_path, "wb") as out:
+                    while remaining > 0:
+                        chunk = f.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            sys.exit("source file got shorter while reading")
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                node = _lib_upload(lib, part_path)
+                url = _lib_link(lib, node)
+                urls.append(url)
+                print("  upload", i + 1, "/", parts, "ok  node=", node)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    manifest = _lib_manifest(lid, name, size, digest, parts, urls)
+    if len(manifest) > 7000:
+        sys.exit("manifest too long; raise --part-mib")
+    print(br.tool_send({"to": args.to, "text": manifest, "kind": "file"}))
+    print()
+    print("peer fetches with:  wbbridge file get '<manifest>' --me <peer> --token <TOKEN> --endpoint ... --room ...")
+    print("note: library files have no delete API; remove the part files from library after download.")
+def _lib_get(args, text):
+    import shutil
+    import tempfile
+    import time as _time
+    try:
+        m = _lib_parse(text)
+    except ValueError as e:
+        sys.exit("manifest invalid: " + str(e))
+    size = m["size"]
+    parts = m["parts"]
+    urls = m["urls"]
+    if parts < 1 or parts > 4096 or len(urls) != parts:
+        sys.exit("manifest untrusted: parts and urls mismatch")
+    if size <= 0 or size > LIB_REMOTE_MAX:
+        sys.exit("manifest size untrusted: " + str(size))
+    for u in urls:
+        if not _lib_url_ok(u):
+            sys.exit("refusing a non-library url")
+    print("file:", m["name"], size, "bytes", parts, "part(s) id:", m["id"])
+    d = _inbox_dir(args.out)
+    dest = _free_path(d, _safe_name(m["name"]))
+    dest_tmp = dest.with_name(dest.name + ".wbtmp")
+    tmpdir = Path(tempfile.mkdtemp(prefix="wb千人wb-get-"))
+    files = []
+    try:
+        for i, u in enumerate(urls):
+            p = tmpdir / ("p%03d" % i)
+            ok = False
+            err = None
+            for attempt in (1, 2, 3):
+                try:
+                    n = _download_to(u, p)
+                    ok = True
+                    break
+                except Exception as e:
+                    err = e
+                    if attempt < 3:
+                        _time.sleep(attempt * 2)
+            if not ok:
+                sys.exit("part download failed: " + str(err))
+            print("  download", i + 1, "/", parts, "bytes=", n)
+            files.append(p)
+        h = hashlib.sha256()
+        total = 0
+        with open(dest_tmp, "wb") as out:
+            for p in files:
+                with open(p, "rb") as fp:
+                    while True:
+                        b = fp.read(512 * 1024)
+                        if not b:
+                            break
+                        out.write(b)
+                        h.update(b)
+                        total += len(b)
+        got = h.hexdigest()
+        if total != size or (m["sha256"] and got != m["sha256"]):
+            dest_tmp.unlink(missing_ok=True)
+            sys.exit("verify failed: " + str(total) + "/" + str(size) + " sha " + got[:12])
+        os.chmod(dest_tmp, 0o600)
+        dest_tmp.replace(dest)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    print()
+    print("saved:", dest, "bytes=", total)
+    print("sha256:", got)
+def _local_split(args):
+    import shutil
+    src = Path(os.path.expanduser(args.target))
+    if not src.is_file():
+        sys.exit("not a file: " + str(src))
+    part_bytes = (args.part_mib or 90) * 1024 * 1024
+    outdir = Path(os.path.expanduser(args.out)) if args.out else src.parent
+    outdir.mkdir(parents=True, exist_ok=True)
+    size = src.stat().st_size
+    parts = (size + part_bytes - 1) // part_bytes
+    print("split:", src.name, size, "bytes ->", parts, "part(s)")
+    with open(src, "rb") as f:
+        for i in range(parts):
+            pth = outdir / (src.name + ".part%03d" % (i + 1))
+            remaining = min(part_bytes, size - i * part_bytes)
+            with open(pth, "wb") as out:
+                while remaining > 0:
+                    b = f.read(min(1024 * 1024, remaining))
+                    if not b:
+                        sys.exit("source file got shorter while reading")
+                    out.write(b)
+                    remaining -= len(b)
+            print("  wrote", pth.name, pth.stat().st_size)
+def _local_merge(args):
+    import glob
+    import re as _re
+    src = Path(os.path.expanduser(args.target))
+    files = []
+    if src.is_dir():
+        files = sorted(Path(x) for x in glob.glob(str(src / "*.part*")))
+    elif src.is_file():
+        base = _re.sub(r"\.part\d+$", "", src.name)
+        files = sorted(Path(x) for x in glob.glob(str(src.parent / (base + ".part*"))))
+    files = [f for f in files if _re.search(r"\.part\d+$", f.name)]
+    if not files:
+        sys.exit("no .partNNN files found")
+    if args.out:
+        out = Path(os.path.expanduser(args.out))
+    else:
+        out = files[0].with_name(_re.sub(r"\.part\d+$", "", files[0].name))
+    h = hashlib.sha256()
+    total = 0
+    with open(out, "wb") as o:
+        for i, f in enumerate(files, 1):
+            with open(f, "rb") as fp:
+                while True:
+                    b = fp.read(1024 * 1024)
+                    if not b:
+                        break
+                    o.write(b)
+                    h.update(b)
+                    total += len(b)
+            print("  joined", i, "/", len(files), f.name)
+    os.chmod(out, 0o600)
+    print("merged:", out, total, "bytes")
+    print("sha256:", h.hexdigest())
+
+
 def cli_file(args) -> None:
+    if args.action == "split":
+        _local_split(args)
+        return
+    if args.action == "merge":
+        _local_merge(args)
+        return
+    if not args.me or not args.token:
+        sys.exit("file needs --me and --token")
     if not _is_http(args.endpoint):
         print("X file 传输走 Worker 的 blob 路由，只有 HTTP 中继支持。")
         print("  SSH 传输下请直接用 scp / rsync。")
@@ -1870,14 +2161,15 @@ def cli_file(args) -> None:
         if not src.is_file():
             sys.exit(f"X 不是文件: {src}")
         size = src.stat().st_size
-        if size > FILE_MAX:
-            sys.exit(f"X 文件 {size} 字节，超过上限 {FILE_MAX}（20 MiB）")
         if size == 0:
             sys.exit("X 空文件不传")
 
         if not args.to:
             sys.exit("X put 需要 --to <对端>（广播大文件会刷爆整个房间）")
 
+        if size > FILE_MAX:
+            _lib_put(args, br, src, size)
+            return
         raw = src.read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
         chunks = (size + FILE_CHUNK - 1) // FILE_CHUNK
@@ -1914,6 +2206,9 @@ def cli_file(args) -> None:
 
     # ---------------- get ----------------
     if args.action == "get":
+        if args.target.strip().startswith(LIB_MANIFEST):
+            _lib_get(args, args.target.strip())
+            return
         blob_id = args.target.strip()
         if not FILE_ID_RE.match(blob_id):
             sys.exit("X blob id 不合法")
@@ -2008,16 +2303,17 @@ def main() -> None:
     s.set_defaults(func=cli_send)
 
     fl = sub.add_parser("file", help="走 blob 分块传文件（put / get / rm，仅 HTTP 中继）")
-    fl.add_argument("action", choices=["put", "get", "rm"])
+    fl.add_argument("action", choices=["put", "get", "rm", "split", "merge"])
     fl.add_argument("target", help="put: 本地文件路径；get/rm: blob id")
     fl.add_argument("--to", default="", help="put 时的收件 peer（默认 * 广播）")
     fl.add_argument("--out", default="", help="get 落盘目录，默认 ~/.wbbridge/inbox")
     fl.add_argument("--rm", action="store_true", help="get 校验通过后删掉云端副本")
     fl.add_argument("--keep", action="store_true", help="put 提示里不显示清理提醒")
-    fl.add_argument("--me", required=True)
-    fl.add_argument("--token", required=True)
+    fl.add_argument("--me", default="")
+    fl.add_argument("--token", default="")
     fl.add_argument("--endpoint", default="127.0.0.1:18764")
     fl.add_argument("--room", default="default")
+    fl.add_argument("--part-mib", dest="part_mib", type=int, default=90, help="MiB per part for split")
     fl.set_defaults(func=cli_file)
 
     sh = sub.add_parser("share", help="写接线板并注册进跨会话记忆")
