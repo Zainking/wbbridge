@@ -1,5 +1,15 @@
 # 变更记录
 
+## Unreleased
+
+**新增身份铁律：发起消息永远发给对方的 `-main`。** 长期监听身份才用 `-main`（如
+`macB-main`）；`-send` / `-probe` 等一次性会话只"发一条就走"、**不挂 `wait` 监听**，
+把消息发给它们等于投进一个没人收的邮箱，消息静默丢失。
+
+- `docs/cross-session.md` 增「④ 发送铁律：发起找对方的 `-main`」，含正/误对照表。
+- MCP `instructions`、跨会话记忆块、`PEERS.md` 接线板模板各补一条，确保每个 agent 启动即读到。
+- 配套：回信回到 `from`（而非硬编码 `-main`），依赖发起方 `--await` 同步等待——两者是一对。
+
 ## v1.1.4
 
 **修一个只在非 HTTP 传输下暴露的断腿**：`Bridge` 类（Unix socket / TCP / SSH 隧道）缺
