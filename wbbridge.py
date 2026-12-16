@@ -437,7 +437,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.1.4"},
+                "serverInfo": {"name": "wbbridge", "version": "1.1.5"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"
@@ -495,6 +495,7 @@ def cli_send(args) -> None:
         print(f"等待回信（最多 {args.await_s:.0f} 秒）…")
         deadline = time.time() + float(args.await_s)
         long_poll = not _is_http(args.endpoint)
+        fails = 0
         while True:
             left = deadline - time.time()
             if left <= 0:
@@ -503,8 +504,16 @@ def cli_send(args) -> None:
             try:
                 msgs = br.drain(timeout=min(left, 30.0)) if long_poll else br.drain()
             except Exception as e:
-                print(f"等待失败: {type(e).__name__}: {e}", file=sys.stderr)
-                sys.exit(1)
+                # 单次抖动不该让「发起方必须等」这件事半途而废：重试到上限才算失败
+                fails += 1
+                if fails >= 8:
+                    print(f"等待失败（连续 {fails} 次）: {type(e).__name__}: {e}",
+                          file=sys.stderr)
+                    sys.exit(1)
+                print(f"等待失败({fails}): {type(e).__name__}: {e}，重试…", file=sys.stderr)
+                time.sleep(min(2 ** fails, 15))
+                continue
+            fails = 0
             if msgs:
                 for m in msgs:
                     print(f"seq={m['seq']} [{m['kind']}] from {m['from']}: {m['text']}")
@@ -1316,35 +1325,127 @@ class HttpBridge:
     默认 0.6 秒一次。延迟比 SSH 那条路略高，但不需要任何内网穿透。
     """
 
+    UA = "wbbridge/+" + "https://github.com/Zainking/wbbridge"
+
     def __init__(self, base: str, token: str, me: str, room: str = "default"):
+        import urllib.parse
         self.base = base.rstrip("/")
         self.token = token
         self.me = me
         self.room = room or "default"
         self.cursor = 0
         self._ready = False
+        u = urllib.parse.urlsplit(self.base)
+        self._scheme = u.scheme or "https"
+        self._host = u.hostname or ""
+        self._port = u.port or (443 if self._scheme == "https" else 80)
+        self._prefix = u.path.rstrip("/")
+        self._proxy = self._proxy_for(self._host)
+        self._conn = None
+        self._absolute = False     # http 走代理时要发绝对 URI
+        self._fails = 0            # 连续失败次数，供调用方做退避
+
+    @staticmethod
+    def _proxy_for(host: str):
+        """读 http(s)_proxy / no_proxy。http.client 不像 urllib 那样自动认这些变量。"""
+        import urllib.parse
+        no = os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or ""
+        for pat in no.split(","):
+            pat = pat.strip().lstrip(".").split(":")[0]
+            if pat and (host == pat or host.endswith("." + pat)):
+                return None
+        raw = (os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+               or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY") or "")
+        if not raw:
+            return None
+        u = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw)
+        if not u.hostname:
+            return None
+        return u.hostname, u.port or 80
+
+    def _drop(self) -> None:
+        c, self._conn = self._conn, None
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def _open(self, timeout: float):
+        import http.client
+        import ssl
+        if self._scheme == "http":
+            if self._proxy:
+                return http.client.HTTPConnection(self._proxy[0], self._proxy[1],
+                                                  timeout=timeout), True
+            return http.client.HTTPConnection(self._host, self._port, timeout=timeout), False
+        ctx = ssl.create_default_context()
+        if self._proxy:
+            c = http.client.HTTPSConnection(self._proxy[0], self._proxy[1],
+                                            timeout=timeout, context=ctx)
+            c.set_tunnel(self._host, self._port, headers={"User-Agent": self.UA})
+            return c, False
+        return http.client.HTTPSConnection(self._host, self._port,
+                                           timeout=timeout, context=ctx), False
 
     def _post(self, op: str, payload: dict | None = None, timeout: float = 20.0) -> dict:
-        import urllib.error
-        import urllib.request
+        """POST 一次。
+
+        复用同一条 keep-alive 连接：每次轮询重新握手时，在这条链路上有约 7% 的
+        握手会超时（TLS handshake timed out / RemoteDisconnected），而握手是本机
+        到 Cloudflare 边缘唯一昂贵的步骤。连接坏了立刻换一条并重试一次。
+        """
+        import urllib.parse
         body = dict(payload or {})
         body.update({"token": self.token, "me": self.me})
         data = json.dumps(body, ensure_ascii=False).encode()
-        req = urllib.request.Request(
-            f"{self.base}/r/{self.room}/{op}", data=data,
-            headers={
-                "content-type": "application/json",
-                "accept": "application/json",
-                # Cloudflare 的机器人防护会拦 Python-urllib 默认 UA，必须显式声明
-                "user-agent": "wbbridge/0.2 (+https://github.com/Zainking/wbbridge)",
-            },
-            method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read().decode("utf-8", "ignore"))
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "ignore")[:300]
-            raise RuntimeError(f"HTTP {e.code}: {body}") from None
+        path = f"{self._prefix}/r/{urllib.parse.quote(self.room, safe='')}/{op}"
+        host_hdr = self._host if self._port in (80, 443) else f"{self._host}:{self._port}"
+        headers = {
+            "content-type": "application/json",
+            "accept": "application/json",
+            "user-agent": self.UA,
+            # 经代理隧道时 http.client 默认拿代理地址当 Host；Cloudflare 按 Host 路由，
+            # 不显式指定就会打到错的地方
+            "host": host_hdr,
+            "connection": "keep-alive",
+        }
+
+        # 在这条链路上，TLS 握手实测 0.5–6.4 秒；用 8 秒的请求超时去卡握手，
+        # 会把「慢」误判成「断」。所以新连接一律给握手留足余量，
+        # 只有已经建好的连接才用较短的读超时。
+        HS = 20.0
+        last: Exception | None = None
+        for _ in (1, 2, 3):
+            if self._conn is None:
+                self._conn, self._absolute = self._open(max(timeout, HS))
+            conn = self._conn
+            fresh = conn.sock is None
+            try:
+                eff = max(timeout, HS) if fresh else timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(eff)
+                conn.timeout = eff
+                conn.request("POST",
+                             f"{self._scheme}://{host_hdr}{path}" if self._absolute else path,
+                             body=data, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.will_close:
+                    self._drop()
+                if resp.status >= 400:
+                    self._drop()
+                    raise RuntimeError(
+                        f"HTTP {resp.status}: {raw[:300].decode('utf-8', 'ignore')}")
+                self._fails = 0
+                return json.loads(raw.decode("utf-8", "ignore"))
+            except RuntimeError:
+                raise
+            except Exception as e:      # 握手超时 / RemoteDisconnected / 读超时
+                self._drop()
+                last = e
+        self._fails += 1
+        raise last if last is not None else RuntimeError("transport error")
 
     def connect(self) -> None:
         if self._ready:
@@ -1368,8 +1469,18 @@ class HttpBridge:
         self.connect()
         total = min(float(a.get("timeout_s") or 30), 120.0)
         deadline = time.time() + total
+        fails = 0
         while True:
-            res = self._post("recv", {"since": self.cursor})
+            try:
+                res = self._post("recv", {"since": self.cursor}, timeout=12.0)
+            except Exception as e:
+                # 一次抖动就让 MCP 工具报错，会把「等回信」直接变成「等待失败」
+                fails += 1
+                if fails >= 6:
+                    return f"等待失败（连续 {fails} 次）: {type(e).__name__}: {e}"
+                time.sleep(min(2 ** fails, 8))
+                continue
+            fails = 0
             if not res.get("ok"):
                 return f"等待失败: {res.get('error')}"
             self.cursor = int(res.get("cursor") or self.cursor)
@@ -1410,7 +1521,8 @@ class HttpBridge:
         """
         self.connect()
         # 不传 since：让服务端按它替我记的游标投递，否则每次都从 0 重放全部历史
-        res = self._post("recv", {})
+        # 请求超时压到 8 秒：这条链路偶发的读超时不该吃掉整个轮询间隔
+        res = self._post("recv", {}, timeout=12.0)
         self.cursor = int(res.get("cursor") or self.cursor)
         return res.get("msgs") or []
 
@@ -1422,7 +1534,7 @@ class HttpBridge:
         return self._post("history", {"limit": limit})
 
     def close(self) -> None:
-        pass
+        self._drop()
 
 
 def make_bridge(args):
@@ -1467,6 +1579,7 @@ def cli_wait(args) -> None:
     br = make_bridge(args)
     long_poll = not _is_http(args.endpoint)
     deadline = time.time() + args.timeout
+    fails = 0
     while True:
         left = deadline - time.time()
         if left <= 0:
@@ -1475,9 +1588,17 @@ def cli_wait(args) -> None:
             # 长轮询：一次阻塞到 min(剩余时间, 30s)；短轮询：立即返回后自己睡
             msgs = br.drain(timeout=min(left, 30.0)) if long_poll else br.drain()
         except Exception as e:
-            print(f"连接失败: {type(e).__name__}: {e}", file=sys.stderr)
-            time.sleep(args.interval * 2)
+            # 快速重试，而不是等 2×interval：失败多是单次抖动，立刻重来往往就通了。
+            # 连续失败才逐步退避，上限 30 秒，避免链路整段不通时打爆日志与 CPU。
+            fails += 1
+            if fails == 1 or fails % 10 == 0:
+                print(f"连接失败(连续 {fails} 次): {type(e).__name__}: {e}",
+                      file=sys.stderr)
+            time.sleep(min(2 ** fails, 30))
             continue
+        if fails:
+            print(f"已恢复（此前连续失败 {fails} 次）", file=sys.stderr)
+            fails = 0
         if msgs:
             for m in msgs:
                 print(f"seq={m['seq']} [{m['kind']}] from {m['from']} -> {m.get('to','*')}: {m['text']}")

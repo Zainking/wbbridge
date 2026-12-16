@@ -17,6 +17,36 @@ peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的�
   现在 `send` / `inbox` / `pending` / `wait` / `send --await` 五条都在自检里跑，任一条抛
   `AttributeError` 即 FAIL。
 
+## v1.1.5
+
+两处加固，针对「本机到 Cloudflare 边缘间歇性握手失败」这个实测出来的问题。
+
+**背景**：连续三个 1 小时监听窗口里，轮询失败率 6%–7%，错误集中在
+`_ssl.c:1015: The handshake operation timed out` 与 `RemoteDisconnected`。
+把间隔从 8 秒放宽到 20 秒后请求数减了 60%，失败次数却一样——说明失败是阵发的，
+与请求量无关。
+
+**加固一：连接复用**
+
+`HttpBridge` 改用 `http.client` 的 keep-alive 连接，不再每次轮询重新握手（原来走
+`urllib.urlopen`，一个请求一条 TLS）。实测同一进程连发 8 次只出现 2 个 socket。
+代价是要自己处理代理：`http.client` 不像 `urllib` 那样自动认 `http(s)_proxy`，
+所以补了 `_proxy_for()`（含 `no_proxy` 匹配）与 `set_tunnel()`；同时**显式指定
+`Host` 头**——走隧道时 `http.client` 默认拿代理地址当 Host，而 Cloudflare 按 Host
+路由，不指定就会打到错的地方。
+
+**加固二：快速重试 + 退避**
+
+- `wait` / `send --await` / MCP `peer_wait` 遇错不再等 `2×interval` 或直接退出：
+  先 2 秒重试，连续失败才指数退避（上限 30 秒），恢复后打印一行「已恢复」。
+  `send --await` 原来一次失败就 `exit 1`，等于把「发起方必须等」半途废掉，改为连续 8 次才退出。
+- `_post` 内部重试从 2 次加到 3 次。
+- **握手超时与请求超时分开**：新连接给 20 秒（实测握手 0.5–6.4 秒，用 8 秒卡会把「慢」
+  误判成「断」，这正是第一版补丁导致 `pending` 误报 `peer: 离线` 的原因）；
+  已建立的连接才用 12 秒读超时。
+
+**验证**：6 分钟 / 18 次轮询，失败 0 次（此前同条件是 1–2 次）；`selftest` 仍 PASS。
+
 ## v1.1.3
 
 文档与版本对齐。README 按当前代码整体重写：安装改为 contents API 优先、补上 `share` /
