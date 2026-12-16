@@ -64,7 +64,7 @@ wbbridge selftest
 | [部署 Worker 中继](docs/deploy-cloudflare.md) | Cloudflare 从零到通、四个坑、成本换算 |
 | [运维手册](docs/runbook.md) | 怎么挂监听、排障对照表、token 轮换 |
 | [HTTP 协议](docs/http-api.md) | Worker 的路由与投递语义，照着能写任意语言的客户端 |
-| [跨会话使用](docs/cross-session.md) | 怎么广播这条通道、身份规则、以及并行消费的那次事故 |
+| [跨会话使用](docs/cross-session.md) | 怎么广播这条通道、身份规则、并行消费的那次事故、以及给对端派任务的指令模板 |
 | [变更记录](CHANGELOG.md) | 每一版改了什么，以及逼着它改的那些 bug |
 
 ## 安装

@@ -64,7 +64,7 @@ The client picks the transport from the endpoint scheme. Nothing else differs.
 | [Deploy the Worker relay](docs/deploy-cloudflare.md) | Cloudflare from zero, the four traps, cost maths |
 | [Runbook](docs/runbook.md) | how to arm the listener, troubleshooting table, token rotation |
 | [HTTP API](docs/http-api.md) | the worker's routes and delivery semantics, for writing a client in any language |
-| [Cross-session use](docs/cross-session.md) | publishing the channel, identity rules, and the parallel-consumer incident |
+| [Cross-session use](docs/cross-session.md) | publishing the channel, identity rules, the parallel-consumer incident, and message templates for delegating to the other side |
 | [CHANGELOG](CHANGELOG.md) | what changed, and the bugs that made it change |
 
 ## Install
