@@ -61,6 +61,8 @@ const PAGE = 200;         // 单次 recv 最多返回这么多条
 const BLOB_TTL = 6 * 3600 * 1000;    // 在途文件超过 6 小时无人 ack 就清掉
 const BLOB_CAP = 256 * 1024 * 1024;  // 在途总量上限：中转不是网盘
 const PEER_TTL_H_DEFAULT = 1;        // 会话多久没请求就从 peers 剔除（1 小时；wait 每 20s 轮询，所以 1h 足够；用 PEER_TTL_H 覆盖）
+const GRAVE_TTL_H_DEFAULT = 720;     // 身份被移除后保留多久可复活（30 天）；超过就真没了，回来从当前 head 起收
+const GRAVE_MAX = 200;               // 最多留这么多墓碑，防无限增长
 
 export class Room {
   constructor(state, env) {
@@ -72,6 +74,7 @@ export class Room {
     this.cursors = {};
     this.lastSeen = {};
     this.blobs = {};
+    this.graves = {};
   }
 
   key(seq) {
@@ -85,6 +88,7 @@ export class Room {
     this.cursors = (await this.state.storage.get('cursors')) || {};
     this.lastSeen = (await this.state.storage.get('lastSeen')) || {};
     this.blobs = (await this.state.storage.get('blobidx')) || {};
+    this.graves = (await this.state.storage.get('graves')) || {};
     if (!this.head) {
       const stored = await this.state.storage.list({ prefix: 'm:' });
       let max = 0;
@@ -145,12 +149,13 @@ export class Room {
     this.lastSeen[me] = Date.now();
     const swept = this.sweepPeers(me);
     if (swept) await this.saveMeta();
+    await this.revive(me);   // 有墓碑就原样复活（游标接上），没有就什么都不做
 
     if (op === 'hello') {
       await this.saveMeta();
       return json({
         ok: true,
-        cursor: this.cursors[me] || 0,
+        cursor: this.cursors[me] ?? Math.max(0, this.head - PAGE),
         head: this.head,
         first: Math.max(1, this.head - MEM_KEEP + 1),
         peers: this.peerList(),
@@ -182,7 +187,7 @@ export class Room {
     }
 
     if (op === 'recv') {
-      const since = Number(body.since ?? this.cursors[me] ?? 0);
+      const since = Number(body.since ?? this.cursors[me] ?? Math.max(0, this.head - PAGE));
       const floor = this.msgs.length ? this.msgs[0].seq - 1 : this.head;
       if (since < floor) {
         const end = Math.min(floor, since + PAGE);
@@ -261,6 +266,7 @@ export class Room {
         firstInMemory: this.msgs.length ? this.msgs[0].seq : null,
         peers: Object.keys(this.lastSeen).length,
         retired: this.retiredCount(),
+        graves: Object.keys(this.graves).length,
         peerTtlH: this.peerTtlH(),
         msgsOnDisk: this.head,
         blobBytes: this.blobTotal(),
@@ -276,22 +282,48 @@ export class Room {
         peers: this.peerList(),
         retired: this.retiredCount(),
         retiredPeers: this.retiredNames(),
+        graves: Object.keys(this.graves).length,
+        gravesPeers: Object.keys(this.graves).sort().slice(0, 100),
+        primarySuffix: '-main',
         peerTtlH: this.peerTtlH(),
         head: this.head,
       });
     }
 
     if (op === 'forget') {
-      // 显式抹掉一个身份（活的和死的一起）：peers + 游标，消息一条不动
+      // 移除一个身份：默认搬进墓地（游标留着，随时能复活）；purge 才是真删。
       const id = String(body.id || '').slice(0, 64);
       if (!id) return json({ ok: false, error: 'need id' }, 400);
+      if (this.isPrimary(id) && !body.force) {
+        return json({
+          ok: false,
+          error: `主身份 ${id} 不可删除（真的要做请加 force）`,
+          protected: true,
+        }, 409);
+      }
       const hadPeer = Object.prototype.hasOwnProperty.call(this.lastSeen, id);
       const hadCursor = Object.prototype.hasOwnProperty.call(this.cursors, id);
+      const cursor = Number(this.cursors[id]);
       delete this.lastSeen[id];
       delete this.cursors[id];
+      let graved = false;
+      if (body.purge) {
+        delete this.graves[id];
+      } else if (hadCursor || this.graves[id]) {
+        // 断线重连靠这条：记下它读到哪，回来原样接上
+        this.graves[id] = {
+          cursor: hadCursor ? cursor : Number(this.graves[id].cursor) || 0,
+          head: this.head,
+          ts: Date.now(),
+        };
+        graved = true;
+        this.trimGraves();
+      }
       await this.saveMeta();
+      await this.saveGraves();
       return json({ ok: true, id, removed: { peer: hadPeer, cursor: hadCursor },
-                    retired: this.retiredCount() });
+                    graved, purged: !!body.purge,
+                    graves: Object.keys(this.graves).length });
     }
 
     // ---- 文件分块（blob）----
@@ -456,6 +488,54 @@ export class Room {
     }
     if (next !== null) await this.state.storage.setAlarm(next);
     console.log(`blob ttl sweep: freed ${freed}B, left ${Object.keys(this.blobs).length}`);
+  }
+
+  isPrimary(name) {
+    return /-main$/i.test(String(name || ''));
+  }
+
+  graveTtlH() {
+    const h = Number(this.env.GRAVE_TTL_H || GRAVE_TTL_H_DEFAULT);
+    return Number.isFinite(h) && h > 0 ? h : GRAVE_TTL_H_DEFAULT;
+  }
+
+  async saveGraves() {
+    await this.state.storage.put('graves', this.graves);
+  }
+
+  trimGraves() {
+    const ids = Object.keys(this.graves);
+    if (ids.length <= GRAVE_MAX) return;
+    ids.sort((a, b) => (this.graves[a].ts || 0) - (this.graves[b].ts || 0));
+    for (const k of ids.slice(0, ids.length - GRAVE_MAX)) delete this.graves[k];
+  }
+
+  async revive(name) {
+    // 墓地过期先清：过期的身份回来就当全新身份，从当前 head 起收，不重放历史
+    const ttl = this.graveTtlH() * 3600 * 1000;
+    const now = Date.now();
+    let dirty = false;
+    for (const [k, v] of Object.entries(this.graves)) {
+      if (now - (Number(v.ts) || 0) > ttl) {
+        delete this.graves[k];
+        dirty = true;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(this.cursors, name)) {
+      if (dirty) await this.saveGraves();
+      return false;
+    }
+    const g = this.graves[name];
+    if (!g) {
+      if (dirty) await this.saveGraves();
+      return false;
+    }
+    // 原样接上：游标是它上次读到的地方，断线期间的消息会补上，更早的一条不重放
+    this.cursors[name] = Number(g.cursor) || 0;
+    delete this.graves[name];
+    await this.saveMeta();
+    await this.saveGraves();
+    return true;
   }
 
   peerTtlH() {

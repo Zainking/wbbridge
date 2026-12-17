@@ -244,6 +244,37 @@ i.e. silent flooding. So cleanup has two layers:
 
 `forget` touches only those two — **no message is ever deleted**.
 
+### Full lifecycle: removal is not deletion
+
+A primary identity (name ending in `-main`) cannot be removed: it is the permanent delivery address of that
+session, and removing it leaves the peer without a target. `peer forget macA-main` is refused unless you
+pass `--force`.
+
+Everything else moves through four states:
+
+| State | Condition | Stored in | On return |
+|---|---|---|---|
+| live | a request within the last hour | `peers` | — |
+| idle | no request for over an hour | `cursors` (kept) | resumes on the first request, no replay |
+| **grave** | explicit `peer forget` | `graves` | **resumes exactly where it stopped**; messages from the gap are delivered, nothing earlier is replayed |
+| gone | `forget --purge`, or 30 days in the grave | nowhere | treated as brand new, starts at the current `head` |
+
+So "delete" means **move to the grave** by default, not erase. Erasing is explicit:
+
+```bash
+wbbridge peer forget macA-review          # removed, but can still come back
+wbbridge peer forget macA-review --purge  # grave removed too
+wbbridge peer forget macB-main --force    # remove a primary identity (you almost never want this)
+```
+
+**A brand new identity catches up one page, not everything**: its first `recv` parks the cursor at
+`head - 200`, so it gets at most 200 messages — enough to include whatever summoned it, small enough not to
+flood an agent with months of history. For older material use `wbbridge archive --q <keyword>` or
+`history --before <seq>` rather than expecting a full replay on subscribe.
+
+One thing to watch instead: **a typo in `--me`** makes a brand new identity, and it will receive the last
+200 messages.
+
 ## The initiator must wait
 
 If you start a conversation, finishing your turn immediately after sending is the same as dropping it: the other agent may be asleep, may need minutes, or may be waiting on a human. `send --await` makes the wait structural rather than a promise:

@@ -10,7 +10,7 @@ POST /r/:room/send      {"token","me","to","kind","text"}     → {"seq"}
 POST /r/:room/recv      {"token","me","since"?}               → {"msgs","cursor","peers"}
 POST /r/:room/history   {"token","me","limit"}                → {"msgs"}
 POST /r/:room/peers     {"token","me"}                        → {"peers","retired","retiredPeers","peerTtlH","head"}
-POST /r/:room/forget    {"token","me","id"}                    → {"removed","retired"}
+POST /r/:room/forget    {"token","me","id","purge"?,"force"?}   → {"removed","graved","graves"}
 POST /r/:room/blob_meta {"token","me","id","put"?}            → {"meta"}
 POST /r/:room/blob_put  {"token","me","id","idx","data"}      → {"ok","id","idx"}
 POST /r/:room/blob_get  {"token","me","id","idx"}             → {"data"}
@@ -143,7 +143,13 @@ print(post("recv"))        # 不传 since，用服务端游标
   （`forget` 的 `keep` 是自己，不会被自己扫掉）；`cursors`（读到哪了）**永不自动删**——删了下一次
   回来会从 `seq=1` 重放全部历史。要清游标只能显式 `forget`。
 - 任何一次 POST 都刷新 `lastSeen[me]`，包括长轮询里的 `recv`；否则挂机数小时的监听会被自己误杀。
-- `forget` 只删 `lastSeen[id]` 与 `cursors[id]`，**消息一条不动**；返回 `removed:{peer,cursor}` 说明这两项原来有没有。
+- `forget` 默认**不真删**：把 `cursors[id]` 搬进 `graves[id] = {cursor, head, ts}`，再删 `lastSeen[id]`。
+  同名身份下次请求时自动复活（`cursors[id] = grave.cursor`，墓碑清掉）——这就是断线重连。
+  `{"purge": true}` 才连墓碑一起删；`{"force": true}` 才允许删主身份。
+- **主身份保护**：`id` 匹配 `/-main$/i` 时直接 `409 {protected:true}`，除非带 `force`。
+- `graves` 有 TTL（`GRAVE_TTL_H`，默认 720 小时＝30 天）与上限（200 条），过期即真消失。
+- **新身份从 `head` 起收**：`hello` 返回的 `cursor` 与 `recv` 的默认 `since` 都落在当前 `head`，
+  所以陌生名字不会收到全量历史。翻旧账用 `archive` / `history`。
 - `retired` = 只剩游标、已不在 `lastSeen` 的身份数；`retiredPeers` 给名字（最多 100 个）。
 - **文件不进归档**：`m:` 只放消息，`b:` 只放分块且在途（6 小时 TTL / ack 即清）。所以
   「存档」的容量盘子只有消息，几百万条也才几十 MB；文件越多不会挤占消息空间。

@@ -46,6 +46,8 @@ PROTO = 1
 DEFAULT_STATE = os.environ.get("WBBRIDGE_STATE", os.path.expanduser("~/.wbbridge"))
 # 会话多久不激活就从 peers 里剔除；0 或负数＝永不剔除。可用 WBBRIDGE_PEER_TTL_H 覆盖。
 PEER_TTL_H = float(os.environ.get("WBBRIDGE_PEER_TTL_H", "1"))
+GRAVE_TTL_H = float(os.environ.get("WBBRIDGE_GRAVE_TTL_H", "720"))   # 身份移除后还能复活多久
+GRAVE_MAX = 200
 
 
 # --------------------------------------------------------------------------
@@ -97,6 +99,7 @@ class Hub:
         self.msgs: list[dict] = []
         self.cursor: dict[str, int] = {}
         self.peers: dict[str, dict] = {}
+        self.graves: dict[str, dict] = {}
         self._load()
 
     def _load(self) -> None:
@@ -114,12 +117,14 @@ class Hub:
             try:
                 st = json.loads(self.state_path.read_text(encoding="utf-8"))
                 self.cursor = {k: int(v) for k, v in st.get("cursor", {}).items()}
+                self.graves = dict(st.get("graves") or {})
             except Exception:
                 pass
 
     def _persist_state(self) -> None:
         tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"cursor": self.cursor}, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps({"cursor": self.cursor, "graves": self.graves},
+                                  ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.state_path)
 
     @property
@@ -166,11 +171,13 @@ class Hub:
             self.peers.setdefault(me, {})["last_seen"] = now_ts()
             self.peers[me]["addr"] = addr
             self._sweep_peers(me)
+            self._revive(me)
 
         if op == "hello":
             with self.cv:
                 self.cv.notify_all()
-                return {"ok": True, "proto": PROTO, "cursor": self.cursor.get(me, 0),
+                return {"ok": True, "proto": PROTO,
+                        "cursor": self.cursor.get(me, max(0, len(self.msgs) - 200)),
                         "head": len(self.msgs), "peers": self._peer_list()}
 
         if op == "send":
@@ -193,7 +200,7 @@ class Hub:
                 return {"ok": True, "seq": msg["seq"]}
 
         if op == "recv":
-            mine = int(req.get("since") or self.cursor.get(me, 0))
+            mine = int(req.get("since") or self.cursor.get(me, max(0, len(self.msgs) - 200)))
             timeout = min(float(req.get("timeout") or 0), 120.0)
             deadline = now_ts() + timeout
             with self.cv:
@@ -244,23 +251,66 @@ class Hub:
                 return {"ok": True, "peers": self._peer_list(),
                         "retired": self._retired_count(),
                         "retired_peers": self._retired_names(),
+                        "graves": len(self.graves),
+                        "graves_peers": sorted(self.graves)[:100],
+                        "primary_suffix": "-main",
                         "peer_ttl_h": PEER_TTL_H, "head": len(self.msgs)}
 
         if op == "forget":
             name = (req.get("id") or "").strip()
             if not name:
                 return {"ok": False, "error": "need id"}
+            if self._is_primary(name) and not req.get("force"):
+                return {"ok": False, "protected": True,
+                        "error": f"主身份 {name} 不可删除（真的要做请加 force）"}
             with self.cv:
                 had_peer = name in self.peers
                 had_cursor = name in self.cursor
+                cur = self.cursor.pop(name, None)
                 self.peers.pop(name, None)
-                self.cursor.pop(name, None)
+                graved = False
+                if req.get("purge"):
+                    self.graves.pop(name, None)
+                elif had_cursor or name in self.graves:
+                    self.graves[name] = {"cursor": cur if had_cursor else
+                                         int(self.graves.get(name, {}).get("cursor") or 0),
+                                         "head": len(self.msgs), "ts": now_ts()}
+                    graved = True
+                    self._trim_graves()
                 self._persist_state()
                 return {"ok": True, "id": name,
                         "removed": {"peer": had_peer, "cursor": had_cursor},
-                        "retired": self._retired_count()}
+                        "graved": graved, "purged": bool(req.get("purge")),
+                        "graves": len(self.graves)}
 
         return {"ok": False, "error": f"unknown op {op!r}"}
+
+    @staticmethod
+    def _is_primary(name: str) -> bool:
+        return bool(re.search(r"-main$", str(name or ""), re.I))
+
+    def _trim_graves(self) -> None:
+        if len(self.graves) <= GRAVE_MAX:
+            return
+        doomed = sorted(self.graves, key=lambda k: self.graves[k].get("ts", 0))
+        for k in doomed[:len(self.graves) - GRAVE_MAX]:
+            self.graves.pop(k, None)
+
+    def _revive(self, name: str) -> bool:
+        ttl = GRAVE_TTL_H * 3600
+        t = now_ts()
+        dirty = False
+        for k in [k for k, v in self.graves.items() if t - v.get("ts", 0) > ttl]:
+            self.graves.pop(k, None)
+            dirty = True
+        if name in self.cursor or name not in self.graves:
+            if dirty:
+                self._persist_state()
+            return False
+        self.cursor[name] = int(self.graves[name].get("cursor") or 0)
+        self.graves.pop(name, None)
+        self._persist_state()
+        return True
 
     def _sweep_peers(self, keep: str = "") -> int:
         """剔除太久没激活的会话。只动 peers，不动 cursor（删游标会让回来的 peer 从 seq=1 重放）。"""
@@ -578,7 +628,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.6.1"},
+                "serverInfo": {"name": "wbbridge", "version": "1.7.0"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"
@@ -1532,7 +1582,8 @@ class HttpBridge:
         return http.client.HTTPSConnection(self._host, self._port,
                                            timeout=timeout, context=ctx), False
 
-    def _post(self, op: str, payload: dict | None = None, timeout: float = 20.0) -> dict:
+    def _post(self, op: str, payload: dict | None = None, timeout: float = 20.0,
+              tolerate: bool = False) -> dict:
         """POST 一次。
 
         复用同一条 keep-alive 连接：每次轮询重新握手时，在这条链路上有约 7% 的
@@ -1579,6 +1630,15 @@ class HttpBridge:
                     self._drop()
                 if resp.status >= 400:
                     self._drop()
+                    if tolerate:
+                        # 4xx 也可能是「有语义的拒绝」（主身份保护、sha 不符…），
+                        # 调用方需要读 body 里的 protected/error，而不是被异常打断
+                        try:
+                            got = json.loads(raw.decode("utf-8", "ignore"))
+                        except Exception:
+                            got = None
+                        if isinstance(got, dict) and "ok" in got:
+                            return got
                     raise RuntimeError(
                         f"HTTP {resp.status}: {raw[:300].decode('utf-8', 'ignore')}")
                 self._fails = 0
@@ -2640,20 +2700,29 @@ def cli_peer(args) -> None:
 
     def call(op: str, payload: dict):
         if _is_http(args.endpoint):
-            return br._post(op, payload, timeout=20.0)
+            return br._post(op, payload, timeout=20.0, tolerate=True)
         return br.call({"op": op, "token": args.token, "me": args.me, **payload}, timeout=20)
 
     if args.action == "forget":
         name = (args.name or "").strip()
         if not name:
             sys.exit("X 要给名字：wbbridge peer forget macA-send")
-        res = call("forget", {"id": name})
+        res = call("forget", {"id": name, "purge": bool(args.purge),
+                              "force": bool(args.force)})
         if not res.get("ok"):
-            sys.exit("X 抹除失败: " + str(res.get("error")))
+            if res.get("protected"):
+                sys.exit(f"X {res.get('error')}\n"
+                         "  主身份（*-main）是这条通道的常驻名字，删了等于让对端失去投递目标。\n"
+                         "  真要删就加 --force，但先想清楚谁会再往这个名字发消息。")
+            sys.exit("X 移除失败: " + str(res.get("error")))
         got = res.get("removed") or {}
-        print(f"已抹除 {name} —— peers {'有' if got.get('peer') else '无'}"
+        print(f"已移除 {name} —— peers {'有' if got.get('peer') else '无'}"
               f" / 游标 {'有' if got.get('cursor') else '无'}；消息一条没动。")
-        print(f"剩余 retired（只剩游标、已不活跃）: {res.get('retired', '?')}")
+        if res.get("purged"):
+            print("墓碑也没留：下次用这个名字出现会被当成全新身份，从当前 head 起收，不重放历史。")
+        elif res.get("graved"):
+            print("已入墓地：它随时能用同一个名字回来，游标原样接上——断线期间的消息会补，"
+                  "更早的一条不重放。")
         return
 
     res = call("peers", {})
@@ -2666,6 +2735,14 @@ def cli_peer(args) -> None:
         print("  （空）")
     for k, v in sorted(peers.items(), key=lambda kv: kv[1].get("idle_s", 0)):
         print(f"  {k:<28} 空闲 {v.get('idle_s')}s")
+    graves = res.get("graves") or 0
+    if graves:
+        gnames = res.get("gravesPeers") or res.get("graves_peers") or []
+        print()
+        print(f"墓地 {graves} 个（已移除，但回来还能原样接上）：")
+        for n in gnames:
+            print(f"  {n}  （想彻底消失：wbbridge peer forget {n} --purge）")
+
     retired = res.get("retired") or 0
     if retired:
         names = res.get("retiredPeers") or res.get("retired_peers") or []
@@ -2751,7 +2828,10 @@ def main() -> None:
 
     pr = sub.add_parser("peer", help="会话列表 / 清理（谁还活着，谁该忘了）")
     pr.add_argument("action", choices=["list", "forget"], nargs="?", default="list")
-    pr.add_argument("name", nargs="?", default="", help="forget 时要抹掉的 peer 名")
+    pr.add_argument("name", nargs="?", default="", help="forget 时要移除的 peer 名")
+    pr.add_argument("--purge", action="store_true",
+                    help="连墓碑一起删（之后同名出现＝全新身份，从 head 起收）")
+    pr.add_argument("--force", action="store_true", help="允许删除主身份（*-main），慎用")
     pr.add_argument("--me", required=True)
     pr.add_argument("--token", required=True)
     pr.add_argument("--endpoint", default="127.0.0.1:18764")
