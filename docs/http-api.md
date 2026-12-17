@@ -117,3 +117,15 @@ print(post("recv"))        # 不传 since，用服务端游标
 攻击面：`id` 是客户端生成的随机串；接收方必须先把 `name` 清洗成 basename、size 与 chunks
 卡上限、拼完算 sha256 校验相等后才落盘，且**不保留可执行位**。这些都在 `wbbridge file`
 里做了（v1.2.0），第三方客户端请照做。
+
+## 存储与归档
+
+- 消息只追加进 DO storage（`m:<seq>`），**永不删除**。内存只保留最近 800 条做加速（`MEM_KEEP`），
+  超出窗口的旧消息仍在 storage 里，按 seq 直接读。
+- `head` 持久化在 `meta` 键；冷启动不再全量 `list`（老房间首次会 list 一次完成迁移）。
+- `stats` → `{head, inMemory, firstInMemory, peers}`。
+- `history {limit, before?}` → 取 `before` 之前的 `limit` 条（不传就是最新）。
+- `archive {from?, to?, q?, limit?, scan?}` → 在归档里按 seq 区间与关键字查，返回
+  `{msgs, scanned, next}`；`next` 不为空表示还有更早的可继续翻。
+- `recv` 单次最多 200 条（`PAGE`）。当调用方游标落后于内存窗口时，服务端从 storage 分页补投，
+  返回 `hasMore`，客户端据此继续取——积压几个月也不会一次性把全部历史塞进内存。

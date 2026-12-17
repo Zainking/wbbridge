@@ -27,6 +27,23 @@ peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的�
   现在 `send` / `inbox` / `pending` / `wait` / `send --await` 五条都在自检里跑，任一条抛
   `AttributeError` 即 FAIL。
 
+## v1.4.0
+
+按「这个对话常年在开」重做存储：不删消息，改成归档 + 查档。
+
+- Worker 去掉「超过 800 条删最老」。消息永久留在 DO storage（`m:<seq>`），内存只保留最近 800 条
+  作加速（`MEM_KEEP`）；`head` 持久化进 `meta`，冷启动不再全量 list（老房间首次 list 一次即可迁移）。
+- `recv` 分页：单次最多 200 条并带 `hasMore`；游标落后于内存窗口时从 storage 分页补投，
+  离线几周也不会一次性把历史灌进内存。
+- 新接口：`stats`；`archive {from,to,q,limit,scan}`（整份归档按关键字/区间检索）；`history` 支持 `before`。
+- 客户端：新增 `wbbridge archive`；MCP 新工具 `peer_archive`；`peer_inbox` 支持 `before`；
+  HTTP `drain` 按 `hasMore` 自动翻页。
+- Python hub：新增 `archive`（扫 `messages.jsonl`）与 `history before`；但启动仍整体载入日志，
+  常年的房间建议走 Worker（已在 README 限制里写明）。
+- 实测（本地 harness 把内存窗口调成 5 条）：发 12 条后 `stats` head=12 / inMemory=5；
+  `recv` 从 0 分页取回 seq 1-7 与 8-12；`archive q=needle` 命中已被挤出内存的 seq 7；
+  `history before=4` 返回 1-3。线上 27 条老数据迁移后读写正常。
+
 ## v1.3.0
 
 大文件通道：超过 20 MiB 的文件走 WorkBuddy 资料库。

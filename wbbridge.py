@@ -120,6 +120,38 @@ class Hub:
         tmp.write_text(json.dumps({"cursor": self.cursor}, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.state_path)
 
+    @property
+    def floor(self) -> int:
+        # socket hub 仍把全部历史放在内存里，没有“内存之外”的区间
+        return 0
+
+    def _scan(self, from_seq=1, to_seq=0, me=None, q="", limit=300, tail=False):
+        out = []
+        if not self.log_path.exists():
+            return out
+        with self.log_path.open(encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    m = json.loads(line)
+                except Exception:
+                    continue
+                s = m.get("seq")
+                if not isinstance(s, int) or s < from_seq:
+                    continue
+                if to_seq and s > to_seq:
+                    continue
+                if me and not (m.get("to") in (me, "*") and m.get("from") != me):
+                    continue
+                if q and q not in str(m.get("text", "")).lower():
+                    continue
+                out.append(m)
+                if not tail and len(out) >= limit:
+                    break
+        return out[-limit:]
+
     # -- 协议 ------------------------------------------------------------
     def handle(self, req: dict, addr: str) -> dict:
         if req.get("token") != self.token:
@@ -158,9 +190,17 @@ class Hub:
             timeout = min(float(req.get("timeout") or 0), 120.0)
             deadline = now_ts() + timeout
             with self.cv:
+                if mine < self.floor:
+                    older = self._scan(from_seq=mine + 1, to_seq=self.floor,
+                                       me=me, limit=300)
+                    nxt = older[-1]["seq"] if older else self.floor
+                    self.cursor[me] = nxt
+                    self._persist_state()
+                    return {"ok": True, "msgs": older, "cursor": nxt,
+                            "hasMore": nxt < self.floor, "peers": self._peer_list()}
                 while True:
                     batch = [m for m in self.msgs if m["seq"] > mine
-                             and m["to"] in (me, "*") and m["from"] != me]
+                             and m["to"] in (me, "*") and m["from"] != me][:300]
                     if batch:
                         break
                     left = deadline - now_ts()
@@ -172,12 +212,25 @@ class Hub:
                 self._persist_state()
                 self.peers[me] = {"last_seen": now_ts(), "addr": addr}
                 return {"ok": True, "msgs": batch, "cursor": new_cursor,
-                        "peers": self._peer_list()}
+                        "hasMore": len(batch) >= 300, "peers": self._peer_list()}
 
         if op == "history":
-            limit = min(int(req.get("limit") or 30), 200)
+            limit = min(max(int(req.get("limit") or 30), 1), 500)
+            before = int(req.get("before") or 0)
             with self.cv:
-                return {"ok": True, "msgs": self.msgs[-limit:]}
+                if not before:
+                    return {"ok": True, "msgs": self.msgs[-limit:]}
+                hits = [m for m in self.msgs if m["seq"] < before]
+                return {"ok": True, "msgs": hits[-limit:]}
+
+        if op == "archive":
+            limit = min(max(int(req.get("limit") or 50), 1), 200)
+            hits = self._scan(from_seq=max(1, int(req.get("from") or 1)),
+                              to_seq=int(req.get("to") or 0),
+                              q=(req.get("q") or "").lower(),
+                              limit=limit, tail=True)
+            return {"ok": True, "msgs": hits, "head": len(self.msgs),
+                    "scanned": len(hits)}
 
         if op == "peers":
             with self.cv:
@@ -267,10 +320,28 @@ TOOLS = [
     },
     {
         "name": "peer_inbox",
-        "description": "读最近的历史消息（不推进游标，纯只读，用于补上下文）。",
+        "description": "读历史消息（不推进游标，纯只读）。before 传一个 seq 就往前翻更早的。",
         "inputSchema": {
             "type": "object",
-            "properties": {"limit": {"type": "integer", "default": 20}},
+            "properties": {
+                "limit": {"type": "integer", "default": 20},
+                "before": {"type": "integer", "description": "只取 seq 小于它的消息，用于往前翻"},
+            },
+        },
+    },
+    {
+        "name": "peer_archive",
+        "description": ("查历史归档（只读）。可按 seq 区间和关键字搜索，用于翻几个月前的对话；"
+                        "不会推进游标，也不影响当前收发。"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "q": {"type": "string", "description": "关键字，不区分大小写，子串匹配"},
+                "from": {"type": "integer", "description": "起始 seq，默认 1"},
+                "to": {"type": "integer", "description": "结束 seq，默认最新"},
+                "limit": {"type": "integer", "default": 50},
+                "scan": {"type": "integer", "description": "最多扫描多少条，默认 2000"},
+            },
         },
     },
     {
@@ -279,6 +350,18 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
+
+
+def _archive_text(msgs, head=None):
+    if not msgs:
+        return "（没有匹配的历史消息）"
+    out = []
+    for m in msgs:
+        out.append("seq=%s [%s] %s→%s: %s" % (
+            m.get("seq"), m.get("kind"), m.get("from"), m.get("to"), m.get("text")))
+    if head:
+        out.append("（房间最新 seq=%s）" % head)
+    return "\n".join(out)
 
 
 class Bridge:
@@ -361,8 +444,11 @@ class Bridge:
 
     def tool_inbox(self, a: dict) -> str:
         self.connect()
-        r = self.call({"op": "history", "token": self.token, "me": self.me,
-                       "limit": int(a.get("limit") or 20)})
+        payload = {"op": "history", "token": self.token, "me": self.me,
+                   "limit": int(a.get("limit") or 20)}
+        if a.get("before"):
+            payload["before"] = int(a["before"])
+        r = self.call(payload)
         msgs = r.get("msgs") or []
         if not msgs:
             return "（历史为空）"
@@ -375,6 +461,16 @@ class Bridge:
         if not peers:
             return "（当前无 peer 在线）"
         return "\n".join(f"{k}: idle {v['idle_s']}s" for k, v in peers.items())
+
+    def tool_archive(self, a: dict) -> str:
+        self.connect()
+        r = self.call({"op": "archive", "token": self.token, "me": self.me,
+                       "q": a.get("q") or "", "from": a.get("from") or 1,
+                       "to": a.get("to") or 0, "limit": int(a.get("limit") or 50),
+                       "scan": int(a.get("scan") or 2000)}, timeout=60)
+        if not r.get("ok"):
+            return "查档失败: " + str(r.get("error"))
+        return _archive_text(r.get("msgs") or [], r.get("head"))
 
     # -- CLI 需要的统一接口（与 HttpBridge 同名同义）-----------------------
     def drain(self, timeout: float = 0.0) -> list:
@@ -439,7 +535,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.3.0"},
+                "serverInfo": {"name": "wbbridge", "version": "1.4.0"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"
@@ -465,6 +561,8 @@ def serve_mcp(args) -> None:
                     text = br.tool_inbox(a)
                 elif name == "peer_list":
                     text = br.tool_peers(a)
+                elif name == "peer_archive":
+                    text = br.tool_archive(a)
                 else:
                     return err(-32602, f"unknown tool {name!r}")
             except Exception as e:
@@ -1501,7 +1599,10 @@ class HttpBridge:
 
     def tool_inbox(self, a: dict) -> str:
         self.connect()
-        res = self._post("history", {"limit": int(a.get("limit") or 20)})
+        payload = {"limit": int(a.get("limit") or 20)}
+        if a.get("before"):
+            payload["before"] = int(a["before"])
+        res = self._post("history", payload)
         msgs = res.get("msgs") or []
         if not msgs:
             return "（历史为空）"
@@ -1516,6 +1617,16 @@ class HttpBridge:
             return "（当前无 peer 在线）"
         return "\n".join(f"{k}: idle {v['idle_s']}s" for k, v in peers.items())
 
+    def tool_archive(self, a: dict) -> str:
+        self.connect()
+        res = self._post("archive", {
+            "q": a.get("q") or "", "from": a.get("from") or 1,
+            "to": a.get("to") or 0, "limit": int(a.get("limit") or 50),
+            "scan": int(a.get("scan") or 2000)}, timeout=30.0)
+        if not res.get("ok"):
+            return "查档失败: " + str(res.get("error"))
+        return _archive_text(res.get("msgs") or [], res.get("head"))
+
     def drain(self, timeout: float = 0.0) -> list:
         """取走所有未投递消息并推进游标（HTTP 版）。
 
@@ -1525,16 +1636,24 @@ class HttpBridge:
         self.connect()
         # 不传 since：让服务端按它替我记的游标投递，否则每次都从 0 重放全部历史
         # 请求超时压到 8 秒：这条链路偶发的读超时不该吃掉整个轮询间隔
-        res = self._post("recv", {}, timeout=12.0)
-        self.cursor = int(res.get("cursor") or self.cursor)
-        return res.get("msgs") or []
+        out = []
+        for _ in range(20):
+            res = self._post("recv", {}, timeout=12.0)
+            self.cursor = int(res.get("cursor") or self.cursor)
+            out.extend(res.get("msgs") or [])
+            if not res.get("hasMore"):
+                break
+        return out
 
     def pending_count(self) -> int:
         return len(self.drain())
 
-    def history(self, limit: int = 1) -> dict:
+    def history(self, limit: int = 1, before: int = 0) -> dict:
         self.connect()
-        return self._post("history", {"limit": limit})
+        payload = {"limit": limit}
+        if before:
+            payload["before"] = before
+        return self._post("history", payload)
 
     def close(self) -> None:
         self._drop()
@@ -2270,6 +2389,22 @@ def cli_file(args) -> None:
     sys.exit("X 未知动作")
 
 
+def cli_archive(args) -> None:
+    br = make_bridge(args)
+    payload = {"q": args.q or "", "from": args.from_seq or 1, "to": args.to_seq or 0,
+               "limit": args.limit, "scan": args.scan}
+    if _is_http(args.endpoint):
+        res = br._post("archive", payload, timeout=60.0)
+    else:
+        res = br.call({"op": "archive", "token": args.token, "me": args.me, **payload},
+                      timeout=60)
+    if not res.get("ok"):
+        sys.exit("查档失败: " + str(res.get("error")))
+    print(_archive_text(res.get("msgs") or [], res.get("head")))
+    if res.get("scanned"):
+        print("（扫描 %s 条，命中 %s 条）" % (res.get("scanned"), len(res.get("msgs") or [])))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="wbbridge", description="Agent-to-agent chat between two machines over plain SSH. One file, zero dependencies, no SaaS.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2315,6 +2450,18 @@ def main() -> None:
     fl.add_argument("--room", default="default")
     fl.add_argument("--part-mib", dest="part_mib", type=int, default=90, help="MiB per part for split")
     fl.set_defaults(func=cli_file)
+
+    ar = sub.add_parser("archive", help="查历史归档（按 seq 区间或关键字）")
+    ar.add_argument("--q", default="", help="关键字，不区分大小写")
+    ar.add_argument("--from", dest="from_seq", type=int, default=0)
+    ar.add_argument("--to", dest="to_seq", type=int, default=0)
+    ar.add_argument("--limit", type=int, default=50)
+    ar.add_argument("--scan", type=int, default=2000)
+    ar.add_argument("--me", required=True)
+    ar.add_argument("--token", required=True)
+    ar.add_argument("--endpoint", default="127.0.0.1:18764")
+    ar.add_argument("--room", default="default")
+    ar.set_defaults(func=cli_archive)
 
     sh = sub.add_parser("share", help="写接线板并注册进跨会话记忆")
     sh.add_argument("--endpoint", default="")

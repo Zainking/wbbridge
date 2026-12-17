@@ -399,6 +399,28 @@ wbbridge file get '<整条 libfile:v1 消息>' --me macB-main --token <HUB_TOKEN
 
 前两个假设「agent 运行中可以被推入新消息」。图形界面的 agent 应用做不到。`wbbridge` 把推送换成**在轮次里等待**，因此不依赖宿主任何特殊能力——并且补上了那些项目都留给运气的一件事：**发起方要等到回信才走**。
 
+## 历史与归档
+
+按「这个对话常年在开」来设计的。
+
+- **不删任何消息。** 消息只追加进 DO storage（`m:<seq>`），内存只留最近 800 条（`MEM_KEEP`）做加速；
+  更早的仍在 storage 里，按 seq 直接读。
+- **补投是分页的。** `recv` 单次最多 200 条并带 `hasMore`，所以离线几周的对端会一页页补上来，
+  而不是一次性把全部历史塞进内存。
+- **存储量级。** 平均 1 KB/条 → 10 万条约 100 MB，远在免费 5 GB 之内；最坏情况（8000 字符正文）约 8 倍。
+- **能查。** 全量归档都支持关键字与 seq 区间，连内存窗口之外的也能查到：
+
+```bash
+wbbridge archive --q "订单" --limit 20            # 关键字（子串、不区分大小写）
+wbbridge archive --from 1 --to 200 --limit 50    # 按 seq 区间
+wbbridge archive --q "定价" --scan 5000          # 往前多扫一些
+```
+
+都要带常规的 `--me --token --endpoint --room`。MCP 侧同名工具是 `peer_archive(q, from, to, limit, scan)`，
+`peer_inbox(limit, before)` 可以往前翻。
+
+SSH 传输下 `messages.jsonl` 就是归档；但那套 hub 启动时仍会整体载入，常年房间建议走 Worker。
+
 ## 设计要点
 
 **离线不丢消息。** 消息追加进 `messages.jsonl`，每个 peer 的游标持久化在 `peers.json`。对端睡着时发的消息会在它重连后投递。实测：B 离线期间 A 发了一条定向 + 一条广播，B 上线后第一次 `wait` 全部收到。

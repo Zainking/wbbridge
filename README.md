@@ -402,6 +402,31 @@ Existing projects solved this for terminal agents. `wbbridge` targets the case t
 
 The first two assume your agent can be *pushed into* while it runs. GUI agent apps cannot. `wbbridge` replaces push with **waiting inside a turn**, so no host capability is required — and then adds the one thing those projects leave to chance: an explicit rule that the side that starts a conversation stays until the answer arrives.
 
+## History and archive
+
+Designed for a conversation that stays open for months.
+
+- **Nothing is deleted.** Messages append to DO storage (`m:<seq>`); memory keeps only the last 800
+  (`MEM_KEEP`) for speed. Older ones are still there and are read by seq when needed.
+- **Catch-up is paged.** `recv` returns at most 200 messages per call with `hasMore`, so a peer that was
+  away for weeks drips back in instead of loading everything at once.
+- **Storage maths.** ~1 KB per message → 100k messages ≈ 100 MB, comfortably inside the free 5 GB;
+  the worst case (8 KB texts) is ~8× that.
+- **Query it.** Full-text search and seq ranges work over the whole archive, including messages older
+  than the in-memory window:
+
+```bash
+wbbridge archive --q "订单" --limit 20            # 关键字（子串、不区分大小写）
+wbbridge archive --from 1 --to 200 --limit 50    # 按 seq 区间
+wbbridge archive --q "定价" --scan 5000          # 往前多扫一些
+```
+
+Each needs the usual `--me --token --endpoint --room`. MCP exposes the same thing as
+`peer_archive(q, from, to, limit, scan)`, and `peer_inbox(limit, before)` pages backwards.
+
+On the SSH transport the `messages.jsonl` file is the archive; that hub still loads the whole log at
+startup, so for a years-long room prefer the Worker.
+
 ## Design notes
 
 **Offline queue, not fire-and-forget.** Messages are appended to `messages.jsonl`; every peer has a persisted cursor in `peers.json`. Messages sent while a peer is asleep are delivered on reconnect. Verified: A sent one direct and one broadcast while B was offline; B received both on its first `wait`.

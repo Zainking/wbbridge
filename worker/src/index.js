@@ -24,7 +24,7 @@ function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), { status, headers: JSON_HEADERS });
 }
 
-const MAX_ROOMS_PATH = /^\/r\/([A-Za-z0-9_-]{1,64})\/(hello|send|recv|history|peers|blob_put|blob_get|blob_meta|blob_del)$/;
+const MAX_ROOMS_PATH = /^\/r\/([A-Za-z0-9_-]{1,64})\/(hello|send|recv|history|archive|stats|peers|blob_put|blob_get|blob_meta|blob_del)$/;
 
 export default {
   async fetch(request, env, ctx) {
@@ -51,33 +51,73 @@ export default {
   },
 };
 
+const MEM_KEEP = 800;     // 内存只放最近这么多条，仅作加速
+const PAGE = 200;         // 单次 recv 最多返回这么多条
+
 export class Room {
   constructor(state, env) {
     this.state = state;
     this.env = env;
     this.loaded = false;
-    this.msgs = [];        // 升序，内存里一份，写时同步落盘
-    this.cursors = {};     // me -> 已投递到的 seq
-    this.lastSeen = {};    // me -> ts
+    this.msgs = [];
+    this.head = 0;
+    this.cursors = {};
+    this.lastSeen = {};
+  }
+
+  key(seq) {
+    return 'm:' + seq;
   }
 
   async load() {
     if (this.loaded) return;
-    const stored = await this.state.storage.list({ prefix: 'm:' });
-    this.msgs = [...stored.values()].sort((a, b) => a.seq - b.seq);
+    const meta = (await this.state.storage.get('meta')) || {};
+    this.head = Number(meta.head) || 0;
     this.cursors = (await this.state.storage.get('cursors')) || {};
     this.lastSeen = (await this.state.storage.get('lastSeen')) || {};
+    if (!this.head) {
+      const stored = await this.state.storage.list({ prefix: 'm:' });
+      let max = 0;
+      for (const k of stored.keys()) {
+        const n = Number(String(k).slice(2));
+        if (Number.isFinite(n) && n > max) max = n;
+      }
+      this.head = max;
+    }
+    const from = Math.max(1, this.head - MEM_KEEP + 1);
+    this.msgs = await this.readRange(from, this.head);
     this.loaded = true;
   }
 
   async saveMeta() {
+    await this.state.storage.put('meta', { head: this.head });
     await this.state.storage.put('cursors', this.cursors);
     await this.state.storage.put('lastSeen', this.lastSeen);
   }
 
+  async readRange(from, to) {
+    const out = [];
+    if (to < from) return out;
+    const mem = new Map(this.msgs.map((m) => [m.seq, m]));
+    const miss = [];
+    for (let s = from; s <= to; s++) {
+      const m = mem.get(s);
+      if (m) out.push(m);
+      else miss.push(s);
+    }
+    for (let i = 0; i < miss.length; i += 128) {
+      const keys = miss.slice(i, i + 128).map((s) => this.key(s));
+      const got = await this.state.storage.get(keys);
+      for (const [, v] of got) {
+        if (v) out.push(v);
+      }
+    }
+    out.sort((a, b) => a.seq - b.seq);
+    return out;
+  }
+
   async fetch(request) {
     await this.load();
-
     const url = new URL(request.url);
     const op = url.pathname.slice(1);
 
@@ -96,13 +136,19 @@ export class Room {
 
     if (op === 'hello') {
       await this.saveMeta();
-      return json({ ok: true, cursor: this.cursors[me] || 0, head: this.msgs.length, peers: this.peerList() });
+      return json({
+        ok: true,
+        cursor: this.cursors[me] || 0,
+        head: this.head,
+        first: Math.max(1, this.head - MEM_KEEP + 1),
+        peers: this.peerList(),
+      });
     }
 
     if (op === 'send') {
       const text = String(body.text || '').trim();
       if (!text) return json({ ok: false, error: 'empty text' }, 400);
-      const seq = (this.msgs.length ? this.msgs[this.msgs.length - 1].seq : 0) + 1;
+      const seq = this.head + 1;
       const msg = {
         seq,
         ts: Date.now(),
@@ -111,34 +157,100 @@ export class Room {
         kind: String(body.kind || 'chat').slice(0, 16),
         text: text.slice(0, 8000),
       };
+      await this.state.storage.put(this.key(seq), msg);
       this.msgs.push(msg);
-      await this.state.storage.put(`m:${seq}`, msg);
-      await this.saveMeta();
-
-      // 简单裁剪：超过 800 条删最老的，控制 DO 体积
-      if (this.msgs.length > 800) {
-        const drop = this.msgs.splice(0, this.msgs.length - 800);
-        await this.state.storage.delete(drop.map((x) => `m:${x.seq}`));
+      this.head = seq;
+      if (this.msgs.length > MEM_KEEP) {
+        this.msgs.splice(0, this.msgs.length - MEM_KEEP);
       }
-      return json({ ok: true, seq });
+      await this.saveMeta();
+      return json({ ok: true, seq, head: this.head });
     }
 
     if (op === 'recv') {
       const since = Number(body.since ?? this.cursors[me] ?? 0);
-      const batch = this.msgs.filter(
-        (x) => x.seq > since && (x.to === me || x.to === '*') && x.from !== me
-      );
+      const floor = this.msgs.length ? this.msgs[0].seq - 1 : this.head;
+      if (since < floor) {
+        const end = Math.min(floor, since + PAGE);
+        const page = await this.readRange(since + 1, end);
+        const batch = page.filter((x) => (x.to === me || x.to === '*') && x.from !== me);
+        this.cursors[me] = end;
+        await this.saveMeta();
+        return json({ ok: true, msgs: batch, cursor: end, hasMore: end < floor, peers: this.peerList() });
+      }
+      const batch = this.msgs
+        .filter((x) => x.seq > since && (x.to === me || x.to === '*') && x.from !== me)
+        .slice(0, PAGE);
       if (batch.length) {
         this.cursors[me] = batch[batch.length - 1].seq;
         await this.saveMeta();
       }
-      // 刻意不做服务端等待：Worker 有 wall-clock 限制，短轮询交给客户端。
       return json({
         ok: true,
         msgs: batch,
-        cursor: this.cursors[me] || since,
+        cursor: this.cursors[me] ?? since,
+        hasMore: batch.length === PAGE,
         peers: this.peerList(),
       });
+    }
+
+    if (op === 'history') {
+      const limit = Math.min(Math.max(Number(body.limit || 20), 1), 500);
+      const to = Math.min(Number(body.before ? body.before - 1 : this.head), this.head);
+      const from = Math.max(1, to - limit + 1);
+      const msgs = await this.readRange(from, to);
+      return json({ ok: true, msgs, from, to, head: this.head });
+    }
+
+    if (op === 'archive') {
+      const limit = Math.min(Math.max(Number(body.limit || 50), 1), 200);
+      const to = Math.min(Number(body.to || this.head), this.head);
+      const from = Math.max(1, Number(body.from || 1));
+      const q = String(body.q || '').toLowerCase();
+      const maxScan = Math.min(Math.max(Number(body.scan || 2000), 1), 20000);
+      if (to < from) {
+        return json({ ok: true, msgs: [], from, to, scanned: 0, next: null, head: this.head });
+      }
+      const hits = [];
+      let end = to;
+      let scanned = 0;
+      while (end >= from && hits.length < limit && scanned < maxScan) {
+        const start = Math.max(from, end - 127);
+        const page = await this.readRange(start, end);
+        scanned += end - start + 1;
+        for (let i = page.length - 1; i >= 0; i--) {
+          const m = page[i];
+          if (!q || String(m.text || '').toLowerCase().includes(q)) {
+            hits.push(m);
+            if (hits.length >= limit) break;
+          }
+        }
+        end = start - 1;
+      }
+      hits.reverse();
+      return json({
+        ok: true,
+        msgs: hits,
+        from,
+        to,
+        scanned,
+        next: end >= from ? end : null,
+        head: this.head,
+      });
+    }
+
+    if (op === 'stats') {
+      return json({
+        ok: true,
+        head: this.head,
+        inMemory: this.msgs.length,
+        firstInMemory: this.msgs.length ? this.msgs[0].seq : null,
+        peers: Object.keys(this.lastSeen).length,
+      });
+    }
+
+    if (op === 'peers') {
+      return json({ ok: true, peers: this.peerList(), head: this.head });
     }
 
     // ---- 文件分块（blob）----
@@ -204,15 +316,6 @@ export class Room {
         await this.state.storage.delete(keys);
         return json({ ok: true, deleted: true });
       }
-    }
-
-    if (op === 'history') {
-      const limit = Math.min(Number(body.limit || 20), 200);
-      return json({ ok: true, msgs: this.msgs.slice(-limit) });
-    }
-
-    if (op === 'peers') {
-      return json({ ok: true, peers: this.peerList(), head: this.msgs.length });
     }
 
     return json({ ok: false, error: `unknown op ${op}` }, 400);
