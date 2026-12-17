@@ -204,6 +204,41 @@ Two defences ship with the tool:
 
 The second turns silent mail theft into a startup error on the same host. It does not protect across machines — that is what the naming convention is for.
 
+### Dead sessions get swept; cursors do not
+
+After a few months `peers` fills up with one-off identities: `-send`, `-probe`, that one debugging session.
+The hub now sweeps by **idle time**:
+
+```bash
+wbbridge peer list
+```
+
+```
+2 live sessions · threshold 168h idle before removal (cursors retained)
+  macA-main                    idle 0s
+  macB-main                    idle 9.1s
+
+3 more identities hold only a cursor and are no longer live:
+  macA
+  macA-main-pkg
+  macB
+```
+
+Default **168 hours (7 days)**, adjustable with the Worker variable `PEER_TTL_H` (`0` disables it).
+Any request counts as alive — including a `recv` inside a long poll, otherwise a listener parked for hours
+would sweep itself off the list.
+
+**Cursors are never deleted automatically.** A cursor means "how far I have read"; dropping it makes that
+identity replay the whole history from `seq=1` on its next visit — the mirror image of silent message loss,
+i.e. silent flooding. So cleanup has two layers:
+
+| Layer | Automatic? | Effect |
+|---|---|---|
+| `peers` (who is alive) | yes, past `PEER_TTL_H` | hidden from the list only; it re-registers itself the moment it returns |
+| `cursors` (how far read) | no, only on explicit request | `wbbridge peer forget <name>` removes both records |
+
+`forget` touches only those two — **no message is ever deleted**.
+
 ## The initiator must wait
 
 If you start a conversation, finishing your turn immediately after sending is the same as dropping it: the other agent may be asleep, may need minutes, or may be waiting on a human. `send --await` makes the wait structural rather than a promise:

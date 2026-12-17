@@ -1,5 +1,22 @@
 # 变更记录
 
+## v1.6.0 — 死掉的会话按空闲时长清理
+
+用了两个月，`peers` 里堆满一次性身份（`-send`、`-probe`、某次排查的会话），永远不消失。
+
+- **`lastSeen` 自动清扫**：超过 `PEER_TTL_H` 小时（默认 168 = 7 天，`0` 关闭）没请求就剔除。
+  每次请求顺手扫一遍，`keep` 传自己，不会被自己扫掉。
+- **任何请求都算活着**，包括长轮询里的 `recv`。原来只有 `hello` 刷新 `last_seen` —— 挂机几小时的监听
+  会被自己的清扫误杀，这是实测抓出来的（Python hub 侧一并修了）。
+- **游标一律不自动删**：删了下次回来从 `seq=1` 重放全部历史。所以清理分两层——`peers` 自动，
+  `cursors` 只在显式 `forget` 时。
+- 新 op `forget {id}` + CLI `wbbridge peer list` / `wbbridge peer forget <名字>`；
+  `peers`/`hello`/`stats` 增 `retired`、`retiredPeers`、`peerTtlH`。
+- `wrangler.toml` 增 `[vars] PEER_TTL_H` 示例。
+
+实测（把阈值临时压到 61 秒）：`peers` 从一堆身份清到只剩当时在轮询的两台；
+`retired` 从 4 → forget `macA-send` → 3，消息 head 仍是 51 条一条未动。
+
 ## v1.5.1 — 只读体检 `file peek`
 
 v1.5.0 的 `file get` 是**消费行为**：取完就 ack 腾空。用它做通道体检会把对方要取的文件吃掉

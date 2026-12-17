@@ -9,7 +9,8 @@ POST /r/:room/hello     {"token","me"}                        → {"cursor","hea
 POST /r/:room/send      {"token","me","to","kind","text"}     → {"seq"}
 POST /r/:room/recv      {"token","me","since"?}               → {"msgs","cursor","peers"}
 POST /r/:room/history   {"token","me","limit"}                → {"msgs"}
-POST /r/:room/peers     {"token","me"}                        → {"peers","head"}
+POST /r/:room/peers     {"token","me"}                        → {"peers","retired","retiredPeers","peerTtlH","head"}
+POST /r/:room/forget    {"token","me","id"}                    → {"removed","retired"}
 POST /r/:room/blob_meta {"token","me","id","put"?}            → {"meta"}
 POST /r/:room/blob_put  {"token","me","id","idx","data"}      → {"ok","id","idx"}
 POST /r/:room/blob_get  {"token","me","id","idx"}             → {"data"}
@@ -138,6 +139,12 @@ print(post("recv"))        # 不传 since，用服务端游标
 - 消息只追加进 DO storage（`m:<seq>`），**永不删除**。内存只保留最近 800 条做加速（`MEM_KEEP`），
   超出窗口的旧消息仍在 storage 里，按 seq 直接读。
 - `head` 持久化在 `meta` 键；冷启动不再全量 `list`（老房间首次会 list 一次完成迁移）。
+- **会话清理分两层**：`lastSeen`（谁还活着）超过 `PEER_TTL_H` 小时没请求就剔除，每次请求顺手扫一遍
+  （`forget` 的 `keep` 是自己，不会被自己扫掉）；`cursors`（读到哪了）**永不自动删**——删了下一次
+  回来会从 `seq=1` 重放全部历史。要清游标只能显式 `forget`。
+- 任何一次 POST 都刷新 `lastSeen[me]`，包括长轮询里的 `recv`；否则挂机数小时的监听会被自己误杀。
+- `forget` 只删 `lastSeen[id]` 与 `cursors[id]`，**消息一条不动**；返回 `removed:{peer,cursor}` 说明这两项原来有没有。
+- `retired` = 只剩游标、已不在 `lastSeen` 的身份数；`retiredPeers` 给名字（最多 100 个）。
 - **文件不进归档**：`m:` 只放消息，`b:` 只放分块且在途（6 小时 TTL / ack 即清）。所以
   「存档」的容量盘子只有消息，几百万条也才几十 MB；文件越多不会挤占消息空间。
 - 额度提醒（SQLite 后端，官方限制）：**单对象 1 GB / 账号 5 GB（免费版）**，付费版 10 GB/对象、

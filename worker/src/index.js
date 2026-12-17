@@ -29,7 +29,7 @@ function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), { status, headers: JSON_HEADERS });
 }
 
-const MAX_ROOMS_PATH = /^\/r\/([A-Za-z0-9_-]{1,64})\/(hello|send|recv|history|archive|stats|peers|blob_put|blob_get|blob_meta|blob_ack|blob_list|blob_del)$/;
+const MAX_ROOMS_PATH = /^\/r\/([A-Za-z0-9_-]{1,64})\/(hello|send|recv|history|archive|stats|peers|forget|blob_put|blob_get|blob_meta|blob_ack|blob_list|blob_del)$/;
 
 export default {
   async fetch(request, env, ctx) {
@@ -60,6 +60,7 @@ const MEM_KEEP = 800;     // 内存只放最近这么多条，仅作加速
 const PAGE = 200;         // 单次 recv 最多返回这么多条
 const BLOB_TTL = 6 * 3600 * 1000;    // 在途文件超过 6 小时无人 ack 就清掉
 const BLOB_CAP = 256 * 1024 * 1024;  // 在途总量上限：中转不是网盘
+const PEER_TTL_H_DEFAULT = 168;      // 会话多久不激活就从 peers 里剔除（7 天；用 PEER_TTL_H 覆盖）
 
 export class Room {
   constructor(state, env) {
@@ -142,6 +143,8 @@ export class Room {
 
     const me = (body.me || 'anonymous').slice(0, 64);
     this.lastSeen[me] = Date.now();
+    const swept = this.sweepPeers(me);
+    if (swept) await this.saveMeta();
 
     if (op === 'hello') {
       await this.saveMeta();
@@ -151,6 +154,8 @@ export class Room {
         head: this.head,
         first: Math.max(1, this.head - MEM_KEEP + 1),
         peers: this.peerList(),
+        retired: this.retiredCount(),
+        peerTtlH: this.peerTtlH(),
       });
     }
 
@@ -255,6 +260,8 @@ export class Room {
         inMemory: this.msgs.length,
         firstInMemory: this.msgs.length ? this.msgs[0].seq : null,
         peers: Object.keys(this.lastSeen).length,
+        retired: this.retiredCount(),
+        peerTtlH: this.peerTtlH(),
         msgsOnDisk: this.head,
         blobBytes: this.blobTotal(),
         blobs: Object.keys(this.blobs).length,
@@ -264,7 +271,27 @@ export class Room {
     }
 
     if (op === 'peers') {
-      return json({ ok: true, peers: this.peerList(), head: this.head });
+      return json({
+        ok: true,
+        peers: this.peerList(),
+        retired: this.retiredCount(),
+        retiredPeers: this.retiredNames(),
+        peerTtlH: this.peerTtlH(),
+        head: this.head,
+      });
+    }
+
+    if (op === 'forget') {
+      // 显式抹掉一个身份（活的和死的一起）：peers + 游标，消息一条不动
+      const id = String(body.id || '').slice(0, 64);
+      if (!id) return json({ ok: false, error: 'need id' }, 400);
+      const hadPeer = Object.prototype.hasOwnProperty.call(this.lastSeen, id);
+      const hadCursor = Object.prototype.hasOwnProperty.call(this.cursors, id);
+      delete this.lastSeen[id];
+      delete this.cursors[id];
+      await this.saveMeta();
+      return json({ ok: true, id, removed: { peer: hadPeer, cursor: hadCursor },
+                    retired: this.retiredCount() });
     }
 
     // ---- 文件分块（blob）----
@@ -429,6 +456,42 @@ export class Room {
     }
     if (next !== null) await this.state.storage.setAlarm(next);
     console.log(`blob ttl sweep: freed ${freed}B, left ${Object.keys(this.blobs).length}`);
+  }
+
+  peerTtlH() {
+    const h = Number(this.env.PEER_TTL_H || PEER_TTL_H_DEFAULT);
+    return Number.isFinite(h) && h > 0 ? h : PEER_TTL_H_DEFAULT;
+  }
+
+  sweepPeers(keep) {
+    const ttl = this.peerTtlH() * 3600 * 1000;
+    const now = Date.now();
+    let gone = 0;
+    for (const [k, v] of Object.entries(this.lastSeen)) {
+      if (k === keep) continue;
+      if (now - (Number(v) || 0) > ttl) {
+        delete this.lastSeen[k];
+        gone++;
+      }
+    }
+    return gone;
+  }
+
+  retiredNames() {
+    const out = [];
+    for (const k of Object.keys(this.cursors)) {
+      if (!Object.prototype.hasOwnProperty.call(this.lastSeen, k)) out.push(k);
+    }
+    return out.sort().slice(0, 100);
+  }
+
+  retiredCount() {
+    // 只清 lastSeen（谁还活着）；cursors 一律不自动删——删了会让回来的 peer 从 seq=1 重放历史
+    let n = 0;
+    for (const k of Object.keys(this.cursors)) {
+      if (!Object.prototype.hasOwnProperty.call(this.lastSeen, k)) n++;
+    }
+    return n;
   }
 
   peerList() {

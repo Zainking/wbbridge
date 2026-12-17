@@ -44,6 +44,8 @@ from pathlib import Path
 
 PROTO = 1
 DEFAULT_STATE = os.environ.get("WBBRIDGE_STATE", os.path.expanduser("~/.wbbridge"))
+# 会话多久不激活就从 peers 里剔除；0 或负数＝永不剔除。可用 WBBRIDGE_PEER_TTL_H 覆盖。
+PEER_TTL_H = float(os.environ.get("WBBRIDGE_PEER_TTL_H", "168"))
 
 
 # --------------------------------------------------------------------------
@@ -159,9 +161,14 @@ class Hub:
         op = req.get("op")
         me = req.get("me") or "anonymous"
 
+        # 任何一次请求都算"活着"——recv 长轮询不刷新就会被清扫误杀
+        with self.cv:
+            self.peers.setdefault(me, {})["last_seen"] = now_ts()
+            self.peers[me]["addr"] = addr
+            self._sweep_peers(me)
+
         if op == "hello":
             with self.cv:
-                self.peers[me] = {"last_seen": now_ts(), "addr": addr}
                 self.cv.notify_all()
                 return {"ok": True, "proto": PROTO, "cursor": self.cursor.get(me, 0),
                         "head": len(self.msgs), "peers": self._peer_list()}
@@ -234,9 +241,45 @@ class Hub:
 
         if op == "peers":
             with self.cv:
-                return {"ok": True, "peers": self._peer_list(), "head": len(self.msgs)}
+                return {"ok": True, "peers": self._peer_list(),
+                        "retired": self._retired_count(),
+                        "retired_peers": self._retired_names(),
+                        "peer_ttl_h": PEER_TTL_H, "head": len(self.msgs)}
+
+        if op == "forget":
+            name = (req.get("id") or "").strip()
+            if not name:
+                return {"ok": False, "error": "need id"}
+            with self.cv:
+                had_peer = name in self.peers
+                had_cursor = name in self.cursor
+                self.peers.pop(name, None)
+                self.cursor.pop(name, None)
+                self._persist_state()
+                return {"ok": True, "id": name,
+                        "removed": {"peer": had_peer, "cursor": had_cursor},
+                        "retired": self._retired_count()}
 
         return {"ok": False, "error": f"unknown op {op!r}"}
+
+    def _sweep_peers(self, keep: str = "") -> int:
+        """剔除太久没激活的会话。只动 peers，不动 cursor（删游标会让回来的 peer 从 seq=1 重放）。"""
+        if PEER_TTL_H <= 0:
+            return 0
+        ttl = PEER_TTL_H * 3600
+        t = now_ts()
+        dead = [k for k, v in self.peers.items()
+                if k != keep and t - v.get("last_seen", 0) > ttl]
+        for k in dead:
+            self.peers.pop(k, None)
+        return len(dead)
+
+    def _retired_names(self) -> list:
+        return sorted(k for k in self.cursor if k not in self.peers)[:100]
+
+    def _retired_count(self) -> int:
+        return len(self._retired_names()) if len(self.cursor) <= 100 else sum(
+            1 for k in self.cursor if k not in self.peers)
 
     def _peer_list(self) -> dict:
         t = now_ts()
@@ -535,7 +578,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.5.1"},
+                "serverInfo": {"name": "wbbridge", "version": "1.6.0"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"
@@ -2592,6 +2635,50 @@ def cli_file(args) -> None:
     sys.exit("X 未知动作")
 
 
+def cli_peer(args) -> None:
+    br = make_bridge(args)
+
+    def call(op: str, payload: dict):
+        if _is_http(args.endpoint):
+            return br._post(op, payload, timeout=20.0)
+        return br.call({"op": op, "token": args.token, "me": args.me, **payload}, timeout=20)
+
+    if args.action == "forget":
+        name = (args.name or "").strip()
+        if not name:
+            sys.exit("X 要给名字：wbbridge peer forget macA-send")
+        res = call("forget", {"id": name})
+        if not res.get("ok"):
+            sys.exit("X 抹除失败: " + str(res.get("error")))
+        got = res.get("removed") or {}
+        print(f"已抹除 {name} —— peers {'有' if got.get('peer') else '无'}"
+              f" / 游标 {'有' if got.get('cursor') else '无'}；消息一条没动。")
+        print(f"剩余 retired（只剩游标、已不活跃）: {res.get('retired', '?')}")
+        return
+
+    res = call("peers", {})
+    if not res.get("ok"):
+        sys.exit("X 取 peers 失败: " + str(res.get("error")))
+    peers = res.get("peers") or {}
+    ttl = res.get("peer_ttl_h", res.get("peerTtlH"))
+    print(f"活跃会话 {len(peers)} 个 · 阈值 {ttl}h 不激活即从列表剔除（游标保留）")
+    if not peers:
+        print("  （空）")
+    for k, v in sorted(peers.items(), key=lambda kv: kv[1].get("idle_s", 0)):
+        print(f"  {k:<28} 空闲 {v.get('idle_s')}s")
+    retired = res.get("retired") or 0
+    if retired:
+        names = res.get("retiredPeers") or res.get("retired_peers") or []
+        print()
+        print(f"另有 {retired} 个身份只剩游标、已不在活跃列表：")
+        for n in names:
+            print(f"  {n}")
+        print("它们不会被自动删——删了下次回来会从 seq=1 重放全部历史。确认不要了再：")
+        print("  wbbridge peer forget <名字>")
+    print()
+    print(f"head = {res.get('head')}")
+
+
 def cli_archive(args) -> None:
     br = make_bridge(args)
     payload = {"q": args.q or "", "from": args.from_seq or 1, "to": args.to_seq or 0,
@@ -2660,6 +2747,15 @@ def main() -> None:
     fl.add_argument("--room", default="default")
     fl.add_argument("--part-mib", dest="part_mib", type=int, default=90, help="MiB per part for split")
     fl.set_defaults(func=cli_file)
+
+    pr = sub.add_parser("peer", help="会话列表 / 清理（谁还活着，谁该忘了）")
+    pr.add_argument("action", choices=["list", "forget"], nargs="?", default="list")
+    pr.add_argument("name", nargs="?", default="", help="forget 时要抹掉的 peer 名")
+    pr.add_argument("--me", required=True)
+    pr.add_argument("--token", required=True)
+    pr.add_argument("--endpoint", default="127.0.0.1:18764")
+    pr.add_argument("--room", default="default")
+    pr.set_defaults(func=cli_peer)
 
     ar = sub.add_parser("archive", help="查历史归档（按 seq 区间或关键字）")
     ar.add_argument("--q", default="", help="关键字，不区分大小写")
