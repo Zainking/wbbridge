@@ -13,7 +13,9 @@ POST /r/:room/peers     {"token","me"}                        → {"peers","head
 POST /r/:room/blob_meta {"token","me","id","put"?}            → {"meta"}
 POST /r/:room/blob_put  {"token","me","id","idx","data"}      → {"ok","id","idx"}
 POST /r/:room/blob_get  {"token","me","id","idx"}             → {"data"}
-POST /r/:room/blob_del  {"token","me","id"}                   → {"deleted"}
+POST /r/:room/blob_ack  {"token","me","id","sha256"}          → {"deleted","freed"}
+POST /r/:room/blob_list {"token","me"}                         → {"blobs","totalBytes","cap"}
+POST /r/:room/blob_del  {"token","me","id"}                    → {"deleted","freed"}
 GET  /health                                                  → {"ok","service","ts"}
 ```
 
@@ -107,23 +109,37 @@ print(post("recv"))        # 不传 since，用服务端游标
 
 语义：
 
-- `blob_meta` **带 `put` 就写元信息**，不带就读；不存在返回 404。
-- `blob_del` 删元信息与全部分块（按 `meta.chunks` 逐个删）。
+- blob 是**在途（in-flight）**，不是存储。中转只做搬运，正本在两端的本机磁盘
+  （`~/.wbbridge/inbox/`，台账 `~/.wbbridge/spool/index.jsonl`）。
+- `blob_meta` **带 `put` 就写元信息**，不带就读（读时刷新 `ts`，等于「有人来取就续命」）；
+  不存在返回 404，客户端应提示「已被取走或过期，让对端重发」。
+- `blob_ack` 是接收方落盘并校验 sha256 之后的确认：对得上才腾空，对不上返回 `409` 且不删。
+  这是**默认路径**——取走即腾空。
+- `blob_del` 无条件腾空（发送方 `file rm`、接收方 `--keep-remote` 的反向操作）。
+  两者都按 `meta.chunks` 逐个删键，删不动的按 `b:<id>:` 前缀兜底扫。
+- **TTL 6 小时**：`blob_put` 会排一个 DO alarm，`alarm()` 清掉 `ts + 6h` 已过的在途 blob，
+  再按最早一个重新排程。消息永不过期，alarm 只清 blob。
+- **在途总量上限 256 MiB**：超过直接 `507 relay full`，避免把 DO 当网盘。免费版单对象上限
+  1 GB、账号 5 GB，base64 膨胀 4/3，所以这个闸门比看上去更必要。
+- `blob_list` 返回在途清单（id / name / size / bytes / from / age_s / ttl_s）与总量。
 - blob **不进消息历史**，也**不会被 `recv` 返回**；通知靠单独一条 `kind=file` 的消息，
   内容是 `file:<id> name=<quoted> size=… chunks=… sha256=…`。
-- 失败的分块表（响应对不上 sha）由客户端丢弃；服务端不做完整性校验，也不认识 sha256。
-- 服务端**不做过期清理**——由发送方的 `file rm` 或接收方的 `file get --rm` 负责。
+- 服务端不做完整性校验（不认识 sha256，只在 `blob_ack` 时做字符串比对）；失败的分块表由客户端丢弃。
 
 攻击面：`id` 是客户端生成的随机串；接收方必须先把 `name` 清洗成 basename、size 与 chunks
-卡上限、拼完算 sha256 校验相等后才落盘，且**不保留可执行位**。这些都在 `wbbridge file`
-里做了（v1.2.0），第三方客户端请照做。
+卡上限、边下边写 `.part` 并在 sha256 相等后才 `os.replace` 落盘，且**不保留可执行位**。
+这些都在 `wbbridge file` 里做了（v1.5.0），第三方客户端请照做。
 
 ## 存储与归档
 
 - 消息只追加进 DO storage（`m:<seq>`），**永不删除**。内存只保留最近 800 条做加速（`MEM_KEEP`），
   超出窗口的旧消息仍在 storage 里，按 seq 直接读。
 - `head` 持久化在 `meta` 键；冷启动不再全量 `list`（老房间首次会 list 一次完成迁移）。
-- `stats` → `{head, inMemory, firstInMemory, peers}`。
+- **文件不进归档**：`m:` 只放消息，`b:` 只放分块且在途（6 小时 TTL / ack 即清）。所以
+  「存档」的容量盘子只有消息，几百万条也才几十 MB；文件越多不会挤占消息空间。
+- 额度提醒（SQLite 后端，官方限制）：**单对象 1 GB / 账号 5 GB（免费版）**，付费版 10 GB/对象、
+  账号不限。写满时 `put` 抛 `SQLITE_FULL`，读和删仍可用——数据可抢救，不会静默损坏。
+- `stats` → `{head, inMemory, firstInMemory, peers, msgsOnDisk, blobBytes, blobs, blobCap, blobTtlH}`。
 - `history {limit, before?}` → 取 `before` 之前的 `limit` 条（不传就是最新）。
 - `archive {from?, to?, q?, limit?, scan?}` → 在归档里按 seq 区间与关键字查，返回
   `{msgs, scanned, next}`；`next` 不为空表示还有更早的可继续翻。

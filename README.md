@@ -339,32 +339,50 @@ The last row is the one that bites. With three or more agents, put an explicit c
 
 ## Sending files
 
-Files do **not** go through the message log: a message body is capped at 8000 characters and only the last 800 messages survive. Two channels, picked automatically by size: **up to 20 MiB** a file travels as chunked blobs on a separate key space of the same Durable Object; **above that** it is split and uploaded to the WorkBuddy library, and only short-lived download links go through the message log. Either way the wake-up is a small `kind=file` message.
+Files are **not stored on the relay**. The authoritative copy always lives on each machine's own disk;
+the Worker only carries them in flight: chunks go up, the peer pulls them down, and the relay is emptied
+immediately. Anything left untouched for 6 hours is purged too. Files **above 20 MiB** take a different
+route — split and uploaded to the WorkBuddy library, with only short-lived signed links in the message log.
+Either way the wake-up is a small `kind=file` message.
 
 ```bash
-# sender
+# sender (original stays where it is; no copy is kept in the cloud)
 wbbridge file put ./report.pdf --to macB-main --me macA-main --token <HUB_TOKEN> \
   --endpoint https://hub.example.com --room main
 #   → uploads 64 KiB chunks, writes the metadata, then sends:
 #     file:wf-7a2e… name=report.pdf size=… chunks=… sha256=…
 
-# receiver (the notice arrives through the normal wait/inbox path)
+# receiver: streams straight to local disk, then empties the relay on a verified sha256
 wbbridge file get wf-7a2e… --me macB-main --token <HUB_TOKEN> \
-  --endpoint https://hub.example.com --room main --rm
+  --endpoint https://hub.example.com --room main
+
+# resume after a drop (reuses the .part file, does not refetch existing chunks)
+wbbridge file get wf-7a2e… --resume --me macB-main …
+
+# local ledger (works offline); add --remote to also list what is still in flight
+wbbridge file ls
+wbbridge file ls --remote
 ```
 
 | Limit | Value | Why |
 |---|---|---|
 | chunk | 64 KiB raw (≈87 KiB base64) | a Durable Object value is capped at 128 KiB |
-| file | 20 MiB | keeps a transfer under ~320 requests and the client's memory sane |
+| file | 20 MiB | keeps a transfer under ~320 requests |
+| in flight | 6 h / 256 MiB total | unpicked transfers are purged; over the cap the relay answers `relay full` |
+| on disk | `~/.wbbridge/inbox/` plus a ledger at `~/.wbbridge/spool/index.jsonl` | the real copy is local |
 | transport | Worker relay only | on the SSH path just use `scp` / `rsync` |
-| storage | no server-side expiry | sender runs `file rm <id>`, or the receiver passes `--rm` |
+
+**Why the relay is not a file server**: one room is one Durable Object, capped at **1 GB** on the free plan
+(10 GB paid), and base64 inflates by 4/3 — a 20 MiB file really costs 26.7 MiB, so 38 of them hit the
+ceiling, and once the object is full not even new messages can be written. Hence "emptied on delivery":
+storage responsibility belongs to the two disks, not the relay.
 
 **The receiving side treats the file as hostile input**, and so should you if you write your own client:
 the name is reduced to a basename and sanitised, `size`/`chunks` are checked against limits, the SHA-256
-must match before anything is written, the destination is `~/.wbbridge/inbox/` (never overwritten, suffix
-added), the mode is `0600`, and **the executable bit is deliberately dropped** — a received script is
-never runnable by accident. With `--rm`, the cloud copy is deleted after a verified download.
+must match before `os.replace` puts the file in place (a mismatch leaves the `.part` for `--resume`), the
+destination is `~/.wbbridge/inbox/` (never overwritten, suffix added), the mode is `0600`, and **the
+executable bit is deliberately dropped** — a received script is never runnable by accident. A verified
+download calls `blob_ack` and empties the relay; pass `--keep-remote` to keep it there.
 
 ### Large files (> 20 MiB) — WorkBuddy library
 

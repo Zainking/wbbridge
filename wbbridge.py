@@ -535,7 +535,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.4.0"},
+                "serverInfo": {"name": "wbbridge", "version": "1.5.0"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"
@@ -1980,6 +1980,92 @@ def _free_path(d: Path, name: str) -> Path:
     raise SystemExit(f"X {d} 里同名文件太多，换个 --out")
 
 
+# ---- 本机落盘台账：文件的归属永远在本机磁盘，中转只负责在途搬运 ----
+SPOOL_DIR = Path(DEFAULT_STATE) / "spool"
+SPOOL_LEDGER = SPOOL_DIR / "index.jsonl"
+FILE_TTL_H = 6                  # 与 worker 的 BLOB_TTL 对齐：在途 6 小时没人取就清
+
+
+def _ledger_add(rec: dict) -> None:
+    SPOOL_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(SPOOL_DIR, 0o700)
+    except OSError:
+        pass
+    rec = dict(rec)
+    rec.setdefault("ts", int(time.time()))
+    if rec.pop("_del", False):
+        rec["op"] = "del"
+    else:
+        rec.setdefault("op", "add")
+    with open(SPOOL_LEDGER, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _ledger_rows() -> list:
+    """读台账，按 id 合并；op=del 的条目剔除。台账是 append-only，坏了也不影响主流程。"""
+    live = {}
+    if not SPOOL_LEDGER.exists():
+        return []
+    for line in SPOOL_LEDGER.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        bid = rec.get("id")
+        if not bid:
+            continue
+        if rec.get("op") == "del":
+            live.pop(bid, None)
+        else:
+            live[bid] = rec
+    return sorted(live.values(), key=lambda r: r.get("ts", 0), reverse=True)
+
+
+def _bytes_h(n) -> str:
+    try:
+        n = float(n or 0)
+    except (TypeError, ValueError):
+        return "?"
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GiB"
+
+
+def _resume_block(part: Path, chunks: int) -> int:
+    """已有 .part 能接上第几块。块固定 FILE_CHUNK，所以取整即可。"""
+    try:
+        have = part.stat().st_size
+    except OSError:
+        return 0
+    if have <= 0:
+        return 0
+    return min(have // FILE_CHUNK, max(chunks - 1, 0))
+
+
+def _print_ledger() -> None:
+    rows = _ledger_rows()
+    if not rows:
+        print("本机台账为空（还没 put/get 过文件）")
+        print(f"台账位置: {SPOOL_LEDGER}")
+        return
+    print(f"{'方向':<4}{'文件':<30}{'大小':>10}  {'时间':<16}{'本机':<6}路径")
+    for rec in rows:
+        p = Path(str(rec.get("path") or ""))
+        alive = p.exists()
+        ts = time.strftime("%m-%d %H:%M", time.localtime(rec.get("ts") or 0))
+        print(f"{rec.get('dir', '?'):<4}{(rec.get('name') or '?')[:28]:<30}"
+              f"{_bytes_h(rec.get('size')):>10}  {ts:<16}"
+              f"{'在' if alive else '缺':<6}{p}")
+    print()
+    print(f"台账: {SPOOL_LEDGER}（本机文件才是正本；中转只在途）")
+
+
 # --------------------------------------------------------------------------
 # Library channel for large files (WorkBuddy library drive files)
 # --------------------------------------------------------------------------
@@ -2265,6 +2351,9 @@ def cli_file(args) -> None:
     if args.action == "merge":
         _local_merge(args)
         return
+    if args.action == "ls" and not args.remote:
+        _print_ledger()          # 纯本地：不连中转也能查
+        return
     if not args.me or not args.token:
         sys.exit("file needs --me and --token")
     if not _is_http(args.endpoint):
@@ -2314,13 +2403,18 @@ def cli_file(args) -> None:
         msg = (f"file:{blob_id} name={urllib.parse.quote(name)} size={size} "
                f"chunks={chunks} sha256={digest}")
         print(br.tool_send({"to": args.to, "text": msg, "kind": "file"}))
+
+        _ledger_add({"dir": "out", "id": blob_id, "name": name, "size": size,
+                     "chunks": chunks, "sha256": digest,
+                     "path": str(src.resolve()), "peer": args.to})
         print()
+        print(f"原件留在这台机器: {src.resolve()}")
+        print(f"中转不留副本（只暂存在途分块）")
         print("对端取文件:")
         print(f"  wbbridge file get {blob_id} --me <对端> --token <TOKEN> "
               f"--endpoint {args.endpoint} --room {args.room}")
-        if not args.keep:
-            print()
-            print("传完记得清理云端副本:  wbbridge file rm " + blob_id + " …（或让对端带 --rm）")
+        print()
+        print(f"对端取完会自动腾空中转；{FILE_TTL_H} 小时内没人取也会自动清。")
         return
 
     # ---------------- get ----------------
@@ -2334,7 +2428,8 @@ def cli_file(args) -> None:
 
         res = br._post("blob_meta", {"id": blob_id})
         if not res.get("ok"):
-            sys.exit(f"X 取元信息失败: {res.get('error')}")
+            sys.exit(f"X 取元信息失败: {res.get('error')}\n"
+                     f"  可能已被取走或超过 {FILE_TTL_H} 小时自动清理，让对端重新 put 一次。")
         meta = res.get("meta") or {}
         size = int(meta.get("size") or 0)
         chunks = int(meta.get("chunks") or 0)
@@ -2342,37 +2437,86 @@ def cli_file(args) -> None:
         if size > FILE_MAX or chunks > 4096 or chunks < 1:
             sys.exit(f"X 元信息不可信（size={size} chunks={chunks}）")
 
+        d = _inbox_dir(args.out)
+        dest = _free_path(d, _safe_name(meta.get("name") or "file.bin"))
+        part = dest.with_name(dest.name + ".part")
+
         print(f"来源   : {meta.get('from', '?')}")
         print(f"文件名 : {meta.get('name')}   {size} 字节   {chunks} 块")
+        print(f"落盘   : {dest}")
 
-        buf = bytearray()
-        for idx in range(chunks):
+        # 边下边写本机磁盘：不把整个文件攒在内存里
+        start = 0
+        if args.resume and part.exists():
+            start = _resume_block(part, chunks)
+            if start:
+                print(f"续传   : 本地已有 {start}/{chunks} 块")
+
+        h = hashlib.sha256()
+        if start:
+            with open(part, "r+b") as g:
+                g.truncate(start * FILE_CHUNK)
+            with open(part, "rb") as g:
+                for blk in iter(lambda: g.read(1 << 20), b""):
+                    h.update(blk)
+
+        for idx in range(start, chunks):
             r = br._post("blob_get", {"id": blob_id, "idx": idx}, timeout=30.0)
             if not r.get("ok"):
-                sys.exit(f"X 第 {idx} 块下载失败: {r.get('error')}")
+                sys.exit(f"X 第 {idx} 块下载失败: {r.get('error')}\n"
+                         f"  已下部分在 {part}，加 --resume 可续传")
             try:
-                buf += base64.b64decode(r.get("data") or "")
+                raw = base64.b64decode(r.get("data") or "")
             except Exception as e:
                 sys.exit(f"X 第 {idx} 块 base64 损坏: {e}")
-            if len(buf) > FILE_MAX:
-                sys.exit("X 已超过大小上限，拒收")
+            with open(part, "ab") as f:
+                f.write(raw)
+            h.update(raw)
             if idx % 4 == 0 or idx == chunks - 1:
                 print(f"  下载 {idx + 1}/{chunks}")
 
-        got_sha = hashlib.sha256(bytes(buf)).hexdigest()
-        if len(buf) != size or (want_sha and got_sha != want_sha):
-            sys.exit(f"X 校验失败（长度 {len(buf)}/{size}，sha256 {got_sha[:12]}… != {want_sha[:12]}…），已丢弃")
+        got_sha = h.hexdigest()
+        got = part.stat().st_size if part.exists() else 0
+        if got != size or (want_sha and got_sha != want_sha):
+            sys.exit(f"X 校验失败（{got}/{size} 字节，sha256 {got_sha[:12]}…）"
+                     f"，半成品留在 {part}，可 --resume 重试")
 
-        d = _inbox_dir(args.out)
-        dest = _free_path(d, _safe_name(meta.get("name") or "file.bin"))
-        dest.write_bytes(bytes(buf))
-        os.chmod(dest, 0o600)          # 刻意不给可执行位：对端文件不自动可执行
+        os.chmod(part, 0o600)          # 刻意不给可执行位：对端文件不自动可执行
+        os.replace(part, dest)
         print()
-        print(f"已保存 : {dest}  ({len(buf)} 字节)  [0600，未加可执行位]")
+        print(f"已保存 : {dest}  ({size} 字节)  [0600，未加可执行位]")
         print(f"sha256 : {got_sha}  ✓")
-        if args.rm:
-            r = br._post("blob_del", {"id": blob_id})
-            print("云端副本已删除" if r.get("ok") else f"删除失败: {r.get('error')}")
+
+        _ledger_add({"dir": "in", "id": blob_id, "name": dest.name, "size": size,
+                     "chunks": chunks, "sha256": got_sha, "path": str(dest),
+                     "peer": meta.get("from", "")})
+
+        if args.keep_remote:
+            print(f"中转副本保留（--keep-remote），{FILE_TTL_H} 小时后自动过期")
+        else:
+            r = br._post("blob_ack", {"id": blob_id, "sha256": got_sha})
+            if r.get("ok"):
+                print("中转已腾空：本机这份现在是唯一副本，重要文件请自行备份")
+            else:
+                print(f"腾空中转失败: {r.get('error')}（本机文件不受影响）")
+        return
+
+    # ---------------- ls ----------------
+    if args.action == "ls":
+        r = br._post("blob_list", {}, timeout=20.0)
+        if not r.get("ok"):
+            sys.exit("X 取中转清单失败: " + str(r.get("error")))
+        inFlight = r.get("blobs") or []
+        print(f"中转在途 {len(inFlight)} 个 · {_bytes_h(r.get('totalBytes') or 0)}"
+              f" / 上限 {_bytes_h(r.get('cap') or 0)}")
+        for b in inFlight:
+            print(f"  {b.get('id')}  {(b.get('name') or '?'):<28} "
+                  f"{_bytes_h(b.get('size')):>9}  在途 {b.get('age_s')}s"
+                  f"/{b.get('ttl_s')}s  from {b.get('from')}")
+        if not inFlight:
+            print("  （空：说明没有东西滞留在中转）")
+        print()
+        _print_ledger()
         return
 
     # ---------------- rm ----------------
@@ -2383,7 +2527,8 @@ def cli_file(args) -> None:
         r = br._post("blob_del", {"id": blob_id})
         if not r.get("ok"):
             sys.exit(f"X 删除失败: {r.get('error')}")
-        print(f"已删除 {blob_id}（元信息与全部分块）")
+        _ledger_add({"id": blob_id, "_del": True})
+        print(f"已从中转删除 {blob_id}（本机落盘副本、台账里的记录都不受影响）")
         return
 
     sys.exit("X 未知动作")
@@ -2437,13 +2582,18 @@ def main() -> None:
                    help="发完后等回信的秒数（发起方应当用）")
     s.set_defaults(func=cli_send)
 
-    fl = sub.add_parser("file", help="走 blob 分块传文件（put / get / rm，仅 HTTP 中继）")
-    fl.add_argument("action", choices=["put", "get", "rm", "split", "merge"])
-    fl.add_argument("target", help="put: 本地文件路径；get/rm: blob id")
+    fl = sub.add_parser("file", help="传文件：落盘在本机，中转只做在途（put / get / ls / rm）")
+    fl.add_argument("action", choices=["put", "get", "ls", "rm", "split", "merge"])
+    fl.add_argument("target", nargs="?", default="",
+                    help="put: 本地文件路径；get/rm: blob id；ls: 留空")
     fl.add_argument("--to", default="", help="put 时的收件 peer（默认 * 广播）")
     fl.add_argument("--out", default="", help="get 落盘目录，默认 ~/.wbbridge/inbox")
-    fl.add_argument("--rm", action="store_true", help="get 校验通过后删掉云端副本")
-    fl.add_argument("--keep", action="store_true", help="put 提示里不显示清理提醒")
+    fl.add_argument("--resume", action="store_true", help="get 断点续传（复用 .part）")
+    fl.add_argument("--keep-remote", dest="keep_remote", action="store_true",
+                    help="get 收妥后不腾空中转（默认立刻腾空）")
+    fl.add_argument("--remote", action="store_true", help="ls 时同时列出中转在途清单")
+    fl.add_argument("--rm", action="store_true", help="（已废弃，默认就会腾空）")
+    fl.add_argument("--keep", action="store_true", help="（已废弃）")
     fl.add_argument("--me", default="")
     fl.add_argument("--token", default="")
     fl.add_argument("--endpoint", default="127.0.0.1:18764")

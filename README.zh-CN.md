@@ -339,30 +339,41 @@ N > 2 时要放弃的东西：
 
 ## 传文件
 
-文件**不走消息日志**：正文上限 8000 字符，只保留最近 800 条。按大小自动分两条通道：**≤ 20 MiB** 走同一个 Durable Object 的独立键空间（分块 blob）；**超过**则切块上传到 WorkBuddy 资料库，消息里只传短期有效的下载链接。到站后照旧发一条 `kind=file` 的小消息把对端叫醒。
+文件**不存在中转里**。正本永远在两端的本机磁盘，Worker 只做「在途搬运」：分块上传 → 对端取走 → 立刻腾空；6 小时没人取也会自动清。超过 20 MiB 的文件另走 WorkBuddy 资料库切块，消息里只传短期签名链。到站后照旧发一条 `kind=file` 的小消息把对端叫醒。
 
 ```bash
-# 发
+# 发（原件原地不动，云端不留副本）
 wbbridge file put ./report.pdf --to macB-main --me macA-main --token <HUB_TOKEN> \
   --endpoint https://hub.example.com --room main
-#   → 按 64 KiB 分块上传、写元信息，然后发一条：
+#   → 按 64 KiB 分块、写元信息，然后发一条：
 #     file:wf-7a2e… name=report.pdf size=… chunks=… sha256=…
 
-# 收（通知走正常的 wait / inbox 路径）
+# 收：边下边写本机磁盘，sha256 通过后自动腾空中转
 wbbridge file get wf-7a2e… --me macB-main --token <HUB_TOKEN> \
-  --endpoint https://hub.example.com --room main --rm
+  --endpoint https://hub.example.com --room main
+
+# 断了接着下（复用 .part，不重下已有块）
+wbbridge file get wf-7a2e… --resume --me macB-main …
+
+# 查本机台账（不连中转也能查）；加 --remote 再看中转在途
+wbbridge file ls
+wbbridge file ls --remote
 ```
 
 | 限制 | 值 | 为什么 |
 |---|---|---|
 | 块 | 64 KiB 原始字节（base64 后 ≈87 KiB） | DO 单值上限 128 KiB |
-| 文件 | 20 MiB | 一次传输约 320 个请求，内存也兜得住 |
+| 单文件 | 20 MiB | 一次传输约 320 个请求 |
+| 中转在途 | 6 小时 / 256 MiB 总量 | 无人取自动清；超量直接拒收（`relay full`） |
+| 落盘 | `~/.wbbridge/inbox/` + `~/.wbbridge/spool/index.jsonl` 台账 | 正本在本机 |
 | 传输 | 仅 Worker 中继 | SSH 那条路直接用 `scp` / `rsync` |
-| 存储 | 服务端不做过期清理 | 发送方 `file rm <id>`，或接收方带 `--rm` |
+
+**为什么不拿中转当网盘**：一个房间的 Durable Object 免费版只有 **1 GB**（付费版 10 GB），base64 还要再涨 4/3 —— 20 MiB 的文件实际占 26.7 MiB，38 个就顶到天花板；而中转存满之后连消息都写不进去。所以这里的设计是「取走即腾空」，**存储责任在两端的磁盘，不在中转**。
 
 **接收端把文件当成不可信输入**（自己写客户端也要照做）：文件名先降到 basename 再清洗，
-`size`/`chunks` 卡上限，SHA-256 相等才落盘，目录固定 `~/.wbbridge/inbox/`（绝不覆盖，重名加后缀），
-权限 `0600`，**刻意不给可执行位**——收到的脚本不会「顺手就能跑」。带 `--rm` 时校验通过后删掉云端副本。
+`size`/`chunks` 卡上限，SHA-256 相等才 `os.replace` 落盘（失败留 `.part` 可续传），目录固定
+`~/.wbbridge/inbox/`（绝不覆盖，重名加后缀），权限 `0600`，**刻意不给可执行位**——收到的脚本
+不会「顺手就能跑」。校验通过即调 `blob_ack` 腾空中转；不想腾空加 `--keep-remote`。
 
 ### 大文件（> 20 MiB）—— 走 WorkBuddy 资料库
 

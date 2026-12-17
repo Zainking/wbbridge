@@ -232,7 +232,7 @@ wbbridge send --me macA-send --to macB-main --kind task --await 200 \
 23,360 字节，1 块。
 
 请执行：
-~/.local/bin/wbbridge file get wf-f8f2f16377cecab1 --rm --me macB-main \
+~/.local/bin/wbbridge file get wf-f8f2f16377cecab1 --me macB-main \
   --token <你现有的 HUB_TOKEN> --endpoint https://hub.example.com --room main
 
 然后回 ack 给 macA-send，报告：落盘路径、字节数、sha256 是否等于
@@ -247,9 +247,11 @@ wbbridge send --me macA-send --to macB-main --kind task --await 200 \
 | 字节数 | 与 `file put` 打印的一致（`file get` 校验过才会写） |
 | `sha256` 是否相等 | 这是唯一硬验收——**只说「下载完成」不算** |
 | 权限 | `0600`，**无可执行位** |
+| 中转 | 对方取完应回一句「中转已腾空」——没腾空说明 ack 没通 |
 
-文件上限 20 MiB、只走 Worker 中继、块数 = `ceil(size / 64 KiB)`。不收的话别硬发——
-先传一个 1 KB 左右的小文件做冒烟测试，通了再发大的。
+文件上限 20 MiB、只走 Worker 中继、块数 = `ceil(size / 64 KiB)`。中转只暂存在途分块：
+对方 `file get` 校验通过就自动腾空，6 小时没人取也会自动清，所以**发完不要指望过夜再去取**。
+不收的话别硬发——先传一个 1 KB 左右的小文件做冒烟测试，通了再发大的。
 
 ### 模板 C：通用任务骨架（不特指工具）
 

@@ -1,5 +1,27 @@
 # 变更记录
 
+## v1.5.0 — 文件落本机，中转只做在途
+
+起因：DO storage 被当成文件存储用，而免费版**单对象只有 1 GB**（账号 5 GB），base64 膨胀
+4/3 —— 20 MiB 的文件实占 26.7 MiB，38 个就顶到天花板，且存满后连新消息都写不进去。
+
+- **文件正本只在本机磁盘**。`file get` 边下边写 `.part`，不再把 20 MiB 攒在内存里；
+  sha256 通过才 `os.replace` 落盘，失败保留 `.part`。
+- **取走即腾空**：`file get` 校验通过后自动 `blob_ack`，中转立刻删掉该 id 的全部分块
+  （`--keep-remote` 可保留）。
+- **中转 TTL = 6 小时**：`blob_put` 排 DO alarm，`alarm()` 清扫过期在途 blob 并按最早一个重排程；
+  `blob_meta` 被读取时刷新 `ts`（有人来取就续命）。消息永不参与这个 TTL。
+- **在途总量闸门 256 MiB**（`BLOB_CAP`）：超过返回 `507 relay full`，不把 DO 当网盘。
+- **本机台账** `~/.wbbridge/spool/index.jsonl` + `file ls`（离线可查，`--remote` 再看中转在途）。
+- `--resume` 断点续传：按 `.part` 已有长度换算块号，前缀参与 sha256，续上后整体校验仍成立。
+- 新 op：`blob_ack`、`blob_list`；`/stats` 增 `blobBytes` / `blobs` / `blobCap` / `blobTtlH`。
+- 兼容：旧客户端仍可 put/get（`blob_meta` 读到的 `ts` 续命、`blob_del` 仍无条件腾空），
+  只是不会自动 ack，靠 TTL 兜底。
+
+实测（房间 `main`，1.5 MiB / 24 块）：put → 在途 2.0 MiB（4/3 膨胀与预期一致）→
+`file get` 落盘 sha256 一致 → `blob_ack` → 在途 0 B；`--resume` 用 10 块前缀续传同样 sha256 一致；
+TTL alarm 单测（伪造 storage）验证：过期 blob 的元信息与分块全部删除、未过期的保留并重排程、消息不受影响。
+
 ## Unreleased
 
 **新增身份铁律：发起消息永远发给对方的 `-main`。** 长期监听身份才用 `-main`（如

@@ -13,7 +13,12 @@
 //   POST /r/:room/blob_meta {token, me, id, put?}           -> {meta}       （put 时写入元信息）
 //   POST /r/:room/blob_put  {token, me, id, idx, data}      -> {ok}
 //   POST /r/:room/blob_get  {token, me, id, idx}            -> {data}
+//   POST /r/:room/blob_ack  {token, me, id, sha256}         -> {deleted}     （对端收妥，立刻腾空）
+//   POST /r/:room/blob_list {token, me}                     -> {blobs}       （在途文件清单）
 //   POST /r/:room/blob_del  {token, me, id}                 -> {deleted}
+//
+// 文件是「在途」不是「存储」：中转只暂留分块，对端 ack 或超过 BLOB_TTL 就清掉，
+// 落盘副本永远在两端的本机磁盘（~/.wbbridge/spool）。
 //
 // 鉴权：环境变量 HUB_TOKEN（wrangler secret put HUB_TOKEN）。
 // 房间隔离靠 DO，不靠 token —— 同一个 token 能进所有房间，需要分权请再拆。
@@ -24,7 +29,7 @@ function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), { status, headers: JSON_HEADERS });
 }
 
-const MAX_ROOMS_PATH = /^\/r\/([A-Za-z0-9_-]{1,64})\/(hello|send|recv|history|archive|stats|peers|blob_put|blob_get|blob_meta|blob_del)$/;
+const MAX_ROOMS_PATH = /^\/r\/([A-Za-z0-9_-]{1,64})\/(hello|send|recv|history|archive|stats|peers|blob_put|blob_get|blob_meta|blob_ack|blob_list|blob_del)$/;
 
 export default {
   async fetch(request, env, ctx) {
@@ -53,6 +58,8 @@ export default {
 
 const MEM_KEEP = 800;     // 内存只放最近这么多条，仅作加速
 const PAGE = 200;         // 单次 recv 最多返回这么多条
+const BLOB_TTL = 6 * 3600 * 1000;    // 在途文件超过 6 小时无人 ack 就清掉
+const BLOB_CAP = 256 * 1024 * 1024;  // 在途总量上限：中转不是网盘
 
 export class Room {
   constructor(state, env) {
@@ -63,6 +70,7 @@ export class Room {
     this.head = 0;
     this.cursors = {};
     this.lastSeen = {};
+    this.blobs = {};
   }
 
   key(seq) {
@@ -75,6 +83,7 @@ export class Room {
     this.head = Number(meta.head) || 0;
     this.cursors = (await this.state.storage.get('cursors')) || {};
     this.lastSeen = (await this.state.storage.get('lastSeen')) || {};
+    this.blobs = (await this.state.storage.get('blobidx')) || {};
     if (!this.head) {
       const stored = await this.state.storage.list({ prefix: 'm:' });
       let max = 0;
@@ -246,6 +255,11 @@ export class Room {
         inMemory: this.msgs.length,
         firstInMemory: this.msgs.length ? this.msgs[0].seq : null,
         peers: Object.keys(this.lastSeen).length,
+        msgsOnDisk: this.head,
+        blobBytes: this.blobTotal(),
+        blobs: Object.keys(this.blobs).length,
+        blobCap: BLOB_CAP,
+        blobTtlH: BLOB_TTL / 3600000,
       });
     }
 
@@ -254,11 +268,30 @@ export class Room {
     }
 
     // ---- 文件分块（blob）----
-    // 单个值 128 KiB 上限，所以客户端按 64 KiB 原始字节 = ~87 KiB base64 切块。
-    // 块存在 b:<id>:<idx>，元信息在 b:<id>，与消息的 m: 前缀互不干扰。
-    if (op === 'blob_put' || op === 'blob_get' || op === 'blob_meta' || op === 'blob_del') {
+    // 中转只做「在途」（in-flight），不是存储：分块暂存 b:<id>:<idx>，
+    // 对端 ack 或超过 BLOB_TTL 立刻清掉。长期副本在两端的本机磁盘。
+    if (op === 'blob_put' || op === 'blob_get' || op === 'blob_meta' ||
+        op === 'blob_ack' || op === 'blob_list' || op === 'blob_del') {
+
+      if (op === 'blob_list') {
+        const list = Object.values(this.blobs)
+          .map((b) => ({
+            id: b.id,
+            name: b.name || '',
+            size: b.size || 0,
+            chunks: b.chunks || 0,
+            bytes: b.bytes || 0,
+            from: b.from || '',
+            age_s: Math.round((Date.now() - (b.ts || 0)) / 1000),
+            ttl_s: Math.round(BLOB_TTL / 1000),
+          }))
+          .sort((a, b) => b.age_s - a.age_s);
+        return json({ ok: true, blobs: list, totalBytes: this.blobTotal(), cap: BLOB_CAP });
+      }
+
       const id = String(body.id || '');
       if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return json({ ok: false, error: 'bad id' }, 400);
+      const cur = this.blobs[id] || null;
 
       if (op === 'blob_put') {
         const idx = Number(body.idx);
@@ -268,8 +301,16 @@ export class Room {
         const data = String(body.data || '');
         if (!data) return json({ ok: false, error: 'empty chunk' }, 400);
         if (data.length > 128 * 1024) return json({ ok: false, error: 'chunk too big' }, 413);
+        if (this.blobTotal() + data.length > BLOB_CAP) {
+          return json({ ok: false, error: 'relay full：在途文件太多，等对端取走，或改用资料库通道' }, 507);
+        }
         await this.state.storage.put(`b:${id}:${idx}`, data);
-        return json({ ok: true, id, idx });
+        const e = cur || { id, ts: Date.now(), bytes: 0, chunks: 0, name: '', from: me };
+        e.bytes = (Number(e.bytes) || 0) + data.length;
+        this.blobs[id] = e;
+        await this.saveBlobs();
+        await this.armTtl();
+        return json({ ok: true, id, idx, inFlight: this.blobTotal() });
       }
 
       if (op === 'blob_meta') {
@@ -291,10 +332,18 @@ export class Room {
             ts: Date.now(),
           };
           await this.state.storage.put(`b:${id}`, meta);
-          return json({ ok: true, meta });
+          const e = cur || { id, ts: Date.now(), bytes: 0, from: me };
+          e.chunks = chunks;
+          e.size = size;
+          e.name = meta.name;
+          this.blobs[id] = e;
+          await this.saveBlobs();
+          await this.armTtl();
+          return json({ ok: true, meta, inFlight: this.blobTotal() });
         }
         const meta = await this.state.storage.get(`b:${id}`);
-        if (!meta) return json({ ok: false, error: 'no such blob' }, 404);
+        if (!meta) return json({ ok: false, error: 'no such blob（可能已被取走或过期）' }, 404);
+        if (cur) { cur.ts = Date.now(); await this.saveBlobs(); }   // 有人来取就续命
         return json({ ok: true, meta });
       }
 
@@ -308,17 +357,78 @@ export class Room {
         return json({ ok: true, id, idx, data });
       }
 
+      if (op === 'blob_ack') {
+        // 对端已落盘并校验通过：立刻腾空中转，这里不该再留任何副本
+        const meta = await this.state.storage.get(`b:${id}`);
+        const want = String(body.sha256 || '');
+        if (!meta) return json({ ok: true, gone: true, note: '已不在中转' });
+        if (want && meta.sha256 && want !== meta.sha256) {
+          return json({ ok: false, error: 'sha256 不匹配，拒绝腾空' }, 409);
+        }
+        const freed = await this.purgeBlob(id, meta);
+        return json({ ok: true, deleted: true, freed });
+      }
+
       if (op === 'blob_del') {
         const meta = await this.state.storage.get(`b:${id}`);
-        const keys = [`b:${id}`];
-        const n = meta && meta.chunks ? meta.chunks : 4097;
-        for (let i = 0; i < n; i++) keys.push(`b:${id}:${i}`);
-        await this.state.storage.delete(keys);
-        return json({ ok: true, deleted: true });
+        const freed = await this.purgeBlob(id, meta);
+        return json({ ok: true, deleted: true, freed });
       }
     }
 
     return json({ ok: false, error: `unknown op ${op}` }, 400);
+  }
+
+  blobTotal() {
+    let sum = 0;
+    for (const v of Object.values(this.blobs)) sum += Number(v.bytes) || 0;
+    return sum;
+  }
+
+  async saveBlobs() {
+    await this.state.storage.put('blobidx', this.blobs);
+  }
+
+  async purgeBlob(id, meta) {
+    const keys = [`b:${id}`];
+    const n = meta && Number.isFinite(Number(meta.chunks)) ? Number(meta.chunks) : 0;
+    for (let i = 0; i < Math.min(n, 4096); i++) keys.push(`b:${id}:${i}`);
+    if (!n) {
+      // 元信息缺失（半途失败的残留）：按分块前缀兜底扫
+      const left = await this.state.storage.list({ prefix: `b:${id}:` });
+      for (const k of left.keys()) keys.push(k);
+    }
+    // 单次 delete 的键数有上限，分批删
+    for (let i = 0; i < keys.length; i += 100) {
+      await this.state.storage.delete(keys.slice(i, i + 100));
+    }
+    const freed = Number(this.blobs[id] && this.blobs[id].bytes) || 0;
+    delete this.blobs[id];
+    await this.saveBlobs();
+    return freed;
+  }
+
+  async armTtl() {
+    const cur = await this.state.storage.getAlarm();
+    if (cur === null) await this.state.storage.setAlarm(Date.now() + BLOB_TTL);
+  }
+
+  async alarm() {
+    await this.load();   // alarm 跑在新实例上，索引得先从 storage 读回来
+    const now = Date.now();
+    let freed = 0;
+    let next = null;
+    for (const [id, b] of Object.entries(this.blobs)) {
+      const expire = (Number(b.ts) || 0) + BLOB_TTL;
+      if (now < expire) {
+        next = next === null ? expire : Math.min(next, expire);
+        continue;
+      }
+      const meta = await this.state.storage.get(`b:${id}`);
+      freed += await this.purgeBlob(id, meta);
+    }
+    if (next !== null) await this.state.storage.setAlarm(next);
+    console.log(`blob ttl sweep: freed ${freed}B, left ${Object.keys(this.blobs).length}`);
   }
 
   peerList() {
