@@ -22,4 +22,4 @@ enabled = true
 # 会话清理：多少小时没有请求就从 peers 列表里剔除（0 = 永不清理）。
 # 只影响「谁在线」的显示；游标不会自动删，需要 `wbbridge peer forget <名字>` 显式抹掉。
 [vars]
-PEER_TTL_H = "168"
+PEER_TTL_H = "1"

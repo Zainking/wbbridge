@@ -60,7 +60,7 @@ const MEM_KEEP = 800;     // 内存只放最近这么多条，仅作加速
 const PAGE = 200;         // 单次 recv 最多返回这么多条
 const BLOB_TTL = 6 * 3600 * 1000;    // 在途文件超过 6 小时无人 ack 就清掉
 const BLOB_CAP = 256 * 1024 * 1024;  // 在途总量上限：中转不是网盘
-const PEER_TTL_H_DEFAULT = 168;      // 会话多久不激活就从 peers 里剔除（7 天；用 PEER_TTL_H 覆盖）
+const PEER_TTL_H_DEFAULT = 1;        // 会话多久没请求就从 peers 剔除（1 小时；wait 每 20s 轮询，所以 1h 足够；用 PEER_TTL_H 覆盖）
 
 export class Room {
   constructor(state, env) {

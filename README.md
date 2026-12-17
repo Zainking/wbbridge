@@ -214,19 +214,24 @@ wbbridge peer list
 ```
 
 ```
-2 live sessions · threshold 168h idle before removal (cursors retained)
+2 live sessions · threshold 1h idle before removal (cursors retained)
   macA-main                    idle 0s
   macB-main                    idle 9.1s
 
-3 more identities hold only a cursor and are no longer live:
+3 more identities hold only a cursor and are currently idle (not abandoned):
   macA
   macA-main-pkg
   macB
 ```
 
-Default **168 hours (7 days)**, adjustable with the Worker variable `PEER_TTL_H` (`0` disables it).
-Any request counts as alive — including a `recv` inside a long poll, otherwise a listener parked for hours
-would sweep itself off the list.
+Default **1 hour**, adjustable with the Worker variable `PEER_TTL_H` (`0` disables it).
+
+Why an hour is enough: `wait` sends a `recv` every 20 seconds, so "no request for an hour" effectively means
+"the process is gone or the network is down". Any request counts as alive — including a `recv` inside a long
+poll, otherwise a listener parked for hours would sweep itself off the list.
+
+Know the side effect up front: **when you are not running `wait`, your own main identity shows up under
+"cursor only" after an hour**. That is normal, not deletion — one request and it is back in the list.
 
 **Cursors are never deleted automatically.** A cursor means "how far I have read"; dropping it makes that
 identity replay the whole history from `seq=1` on its next visit — the mirror image of silent message loss,
@@ -234,7 +239,7 @@ i.e. silent flooding. So cleanup has two layers:
 
 | Layer | Automatic? | Effect |
 |---|---|---|
-| `peers` (who is alive) | yes, past `PEER_TTL_H` | hidden from the list only; it re-registers itself the moment it returns |
+| `peers` (who is alive) | yes, past `PEER_TTL_H` (1h by default) | hidden from the list only; it re-registers itself the moment it returns |
 | `cursors` (how far read) | no, only on explicit request | `wbbridge peer forget <name>` removes both records |
 
 `forget` touches only those two — **no message is ever deleted**.

@@ -45,7 +45,7 @@ from pathlib import Path
 PROTO = 1
 DEFAULT_STATE = os.environ.get("WBBRIDGE_STATE", os.path.expanduser("~/.wbbridge"))
 # 会话多久不激活就从 peers 里剔除；0 或负数＝永不剔除。可用 WBBRIDGE_PEER_TTL_H 覆盖。
-PEER_TTL_H = float(os.environ.get("WBBRIDGE_PEER_TTL_H", "168"))
+PEER_TTL_H = float(os.environ.get("WBBRIDGE_PEER_TTL_H", "1"))
 
 
 # --------------------------------------------------------------------------
@@ -578,7 +578,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.6.0"},
+                "serverInfo": {"name": "wbbridge", "version": "1.6.1"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"
@@ -2670,10 +2670,11 @@ def cli_peer(args) -> None:
     if retired:
         names = res.get("retiredPeers") or res.get("retired_peers") or []
         print()
-        print(f"另有 {retired} 个身份只剩游标、已不在活跃列表：")
+        print(f"另有 {retired} 个身份只剩游标、当前不活跃（不代表已废弃）：")
         for n in names:
             print(f"  {n}")
-        print("它们不会被自动删——删了下次回来会从 seq=1 重放全部历史。确认不要了再：")
+        print("它们随时会回来——一有请求就重新登记，游标不动、不会重放历史。")
+        print("只有确认某个名字再也不会用时才 forget（别把自己的主身份删了）：")
         print("  wbbridge peer forget <名字>")
     print()
     print(f"head = {res.get('head')}")
