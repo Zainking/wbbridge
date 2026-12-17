@@ -1,5 +1,38 @@
 # 变更记录
 
+当前版本 **v1.7.0**。下面按版本倒序；每个 tag 在 GitHub 上也有对应的 Release。
+
+| 版本 | 日期 | 改了什么 |
+|---|---|---|
+| **v1.7.0** | 2026-12-17 | 身份生命周期：删了还能回来 |
+| **v1.6.1** | 2026-12-17 | 会话清理阈值改成 1 小时 |
+| **v1.6.0** | 2026-12-17 | 死掉的会话按空闲时长清理 |
+| **v1.5.1** | 2026-12-17 | 只读体检 `file peek` |
+| **v1.5.0** | 2026-12-17 | 文件落本机，中转只做在途 |
+| **v1.4.0** | 2026-12-17 | 消息只归档不删除，新增查档接口 |
+| **v1.3.0** | 2026-12-17 | 大文件走 WorkBuddy 资料库 |
+| **v1.2.0** | 2026-12-16 | 传文件：分块、校验、落盘 |
+| **v1.1.5** | 2026-12-16 | 握手超时与并发加固 |
+| **v1.1.4** | 2026-12-16 | 修 socket 传输下四条 CLI 断腿 |
+| **v1.1.3** | 2026-12-16 | 文档按当前代码整体重写 |
+| **v1.1.2** | 2026-12-16 | 安装源改 contents API 优先 |
+| **v1.1.1** | 2026-12-16 | 重复 mcp 只告警不退出 |
+| **v1.1.0** | 2026-12-16 | 跨会话可用 |
+| **v1.0.1** | 2026-12-16 | install 钉版本 |
+| **v1.0.0** | 2026-12-16 | 三条传输跑通，功能收敛 |
+| **v0.3.4** | — | 新增 wait：阻塞到一条消息，打印并退出。|
+| **v0.3.3** | — | 新增 inbox：读走未投递消息，供定时任务使用。|
+| **v0.3.0** | — | 新增 Cloudflare Worker + Durable Object 中继…|
+| **v0.2.0** | — | 新增 auto（环境探测与角色判断）。|
+| **v0.1.1** | — | 新增 pair：配对码一键配对。|
+| **v0.1.0** | — | 首版：单文件 hub + MCP 客户端，SSH/Unix socket 传输，…|
+
+---
+
+---
+
+---
+
 ## v1.7.0 — 身份生命周期：删了还能回来
 
 需求原文：「主身份是不可以删除的。除了主身份，其他身份断线了都可以删除。但是要做这个恢复机制，
@@ -83,34 +116,7 @@ v1.5.0 的 `file get` 是**消费行为**：取完就 ack 腾空。用它做通�
 `file get` 落盘 sha256 一致 → `blob_ack` → 在途 0 B；`--resume` 用 10 块前缀续传同样 sha256 一致；
 TTL alarm 单测（伪造 storage）验证：过期 blob 的元信息与分块全部删除、未过期的保留并重排程、消息不受影响。
 
-## Unreleased
-
-**新增身份铁律：发起消息永远发给对方的 `-main`。** 长期监听身份才用 `-main`（如
-`macB-main`）；`-send` / `-probe` 等一次性会话只"发一条就走"、**不挂 `wait` 监听**，
-把消息发给它们等于投进一个没人收的邮箱，消息静默丢失。
-
-- `docs/cross-session.md` 增「④ 发送铁律：发起找对方的 `-main`」，含正/误对照表。
-- MCP `instructions`、跨会话记忆块、`PEERS.md` 接线板模板各补一条，确保每个 agent 启动即读到。
-- 配套：回信回到 `from`（而非硬编码 `-main`），依赖发起方 `--await` 同步等待——两者是一对。
-
-## v1.1.4
-
-**修一个只在非 HTTP 传输下暴露的断腿**：`Bridge` 类（Unix socket / TCP / SSH 隧道）缺
-`drain()`、`pending_count()`、`history()` 三个方法，而 `send --await`、`wait`、`inbox`、
-`pending` 四条 CLI 命令全都调 `br.drain()` —— 于是换到 socket/TCP/SSH 后这四条一律
-`AttributeError: 'Bridge' object has no attribute 'drain'`，只有 MCP 的 `peer_send/peer_wait/
-peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的核心唤醒机制是坏的。
-
-- `Bridge` 补上三个方法，签名与 `HttpBridge` 对齐（`drain(timeout=0.0)`）。
-- `drain` 传 `self.cursor` 而非省略 `since`；省略会让服务端按它自己记的游标投递，
-  客户端重连后两边不同步会重放旧消息。
-- `wait` / `send --await` 在 socket/TCP 下改走 hub 的真长轮询（服务端 `cv.wait`，收信立刻返回），
-  不再按 `--interval` 空转。实测 `--interval 30` 时发信后 0.04 秒即返回。
-- **selftest 覆盖 CLI 入口**。此前只测 MCP 路径，这正是上述 bug 长期没被发现的原因。
-  现在 `send` / `inbox` / `pending` / `wait` / `send --await` 五条都在自检里跑，任一条抛
-  `AttributeError` 即 FAIL。
-
-## v1.4.0
+## v1.4.0 — 消息只归档不删除，新增查档接口
 
 按「这个对话常年在开」重做存储：不删消息，改成归档 + 查档。
 
@@ -127,7 +133,17 @@ peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的�
   `recv` 从 0 分页取回 seq 1-7 与 8-12；`archive q=needle` 命中已被挤出内存的 seq 7；
   `history before=4` 返回 1-3。线上 27 条老数据迁移后读写正常。
 
-## v1.3.0
+同一版还补了**身份铁律**（发起消息永远发给对方的 `-main`，一次性会话不挂 `wait`）：
+
+**新增身份铁律：发起消息永远发给对方的 `-main`。** 长期监听身份才用 `-main`（如
+`macB-main`）；`-send` / `-probe` 等一次性会话只"发一条就走"、**不挂 `wait` 监听**，
+把消息发给它们等于投进一个没人收的邮箱，消息静默丢失。
+
+- `docs/cross-session.md` 增「④ 发送铁律：发起找对方的 `-main`」，含正/误对照表。
+- MCP `instructions`、跨会话记忆块、`PEERS.md` 接线板模板各补一条，确保每个 agent 启动即读到。
+- 配套：回信回到 `from`（而非硬编码 `-main`），依赖发起方 `--await` 同步等待——两者是一对。
+
+## v1.3.0 — 大文件走 WorkBuddy 资料库
 
 大文件通道：超过 20 MiB 的文件走 WorkBuddy 资料库。
 
@@ -145,7 +161,7 @@ peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的�
 实测：21 MiB 文件 → 3 块 × 8 MiB → 3 条短链 → 接收端 `file get '<manifest>'` →
 落盘 sha256 与源一致（c4caa079…）。
 
-## v1.2.0
+## v1.2.0 — 传文件：分块、校验、落盘
 
 **传文件**。Worker 加 `blob_*` 四个操作，客户端加 `file put / get / rm`。
 
@@ -168,7 +184,7 @@ peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的�
 三个攻击面各测一次——`../../../../tmp/pwned.sh` 被清洗成 inbox 里的 basename、`size=30MB` 的
 元信息被客户端拒收、内容篡改被 sha256 拦下且不落盘。
 
-## v1.1.5
+## v1.1.5 — 握手超时与并发加固
 
 两处加固，针对「本机到 Cloudflare 边缘间歇性握手失败」这个实测出来的问题。
 
@@ -198,19 +214,36 @@ peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的�
 
 **验证**：6 分钟 / 18 次轮询，失败 0 次（此前同条件是 1–2 次）；`selftest` 仍 PASS。
 
-## v1.1.3
+## v1.1.4 — 修 socket 传输下四条 CLI 断腿
+
+**修一个只在非 HTTP 传输下暴露的断腿**：`Bridge` 类（Unix socket / TCP / SSH 隧道）缺
+`drain()`、`pending_count()`、`history()` 三个方法，而 `send --await`、`wait`、`inbox`、
+`pending` 四条 CLI 命令全都调 `br.drain()` —— 于是换到 socket/TCP/SSH 后这四条一律
+`AttributeError: 'Bridge' object has no attribute 'drain'`，只有 MCP 的 `peer_send/peer_wait/
+peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的核心唤醒机制是坏的。
+
+- `Bridge` 补上三个方法，签名与 `HttpBridge` 对齐（`drain(timeout=0.0)`）。
+- `drain` 传 `self.cursor` 而非省略 `since`；省略会让服务端按它自己记的游标投递，
+  客户端重连后两边不同步会重放旧消息。
+- `wait` / `send --await` 在 socket/TCP 下改走 hub 的真长轮询（服务端 `cv.wait`，收信立刻返回），
+  不再按 `--interval` 空转。实测 `--interval 30` 时发信后 0.04 秒即返回。
+- **selftest 覆盖 CLI 入口**。此前只测 MCP 路径，这正是上述 bug 长期没被发现的原因。
+  现在 `send` / `inbox` / `pending` / `wait` / `send --await` 五条都在自检里跑，任一条抛
+  `AttributeError` 即 FAIL。
+
+## v1.1.3 — 文档按当前代码整体重写
 
 文档与版本对齐。README 按当前代码整体重写：安装改为 contents API 优先、补上 `share` /
 `--await` / 身份互斥三节、CLI 子命令从"五个"纠正为实际的十三个、传输描述不再以 SSH 为前提。
 
-## v1.1.2
+## v1.1.2 — 安装源改 contents API 优先
 
 - `install.sh` 改为 **contents API 优先**（`Accept: application/vnd.github.raw`），再回退 CDN。
   根因：钉住的 tag 会过期，而 jsDelivr 缓存 `@main`，文档里的安装命令可能装到缺 `share` /
   `--await` / 身份互斥的旧版本，且不报错。默认 ref 回到 `main`。
 - README 的引导命令同步改为 API 形式。
 
-## v1.1.1
+## v1.1.1 — 重复 mcp 只告警不退出
 
 - **同机同名身份互斥**：`~/.wbbridge/locks/<me>.lock` 上的 `flock`。重复的 `wait` 退出 2，
   重复的 `mcp` 只告警不退出（免得宿主丢工具）。
@@ -218,7 +251,7 @@ peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的�
   两边都没有报错。
 - `docs/cross-session.md` 记录该事故，并给出三种并行消费方案的取舍（身份切片 / thread+ack / pub-sub）。
 
-## v1.1.0
+## v1.1.0 — 跨会话可用
 
 跨会话可用。
 
@@ -229,7 +262,11 @@ peer_inbox/peer_list` 还能用。等于说「SSH 或 Tailscale 那条路」的�
   而不是文档约定。
 - MCP `instructions` 与接线板三处冗余同一条规则：发起方必须等到回信才能结束本轮。
 
-## v1.0.0
+## v1.0.1 — install 钉版本
+
+`install.sh` 原先钉的 tag 在重写历史时被删掉了，拉取直接 404。改为钉 `v1.0.1`。
+
+## v1.0.0 — 三条传输跑通，功能收敛
 
 功能收敛，三条路都跑通。以下是到这一版为止的完整能力。
 
