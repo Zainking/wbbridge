@@ -358,6 +358,11 @@ wbbridge file get wf-7a2e… --resume --me macB-main …
 # 查本机台账（不连中转也能查）；加 --remote 再看中转在途
 wbbridge file ls
 wbbridge file ls --remote
+
+# 只读体检：验分片在不在（抽样），--full 连 sha256 一起验
+# 不 ack、不落盘、不续 TTL —— 体检不会把别人要取的文件吃掉
+wbbridge file peek wf-7a2e…
+wbbridge file peek wf-7a2e… --full
 ```
 
 | 限制 | 值 | 为什么 |

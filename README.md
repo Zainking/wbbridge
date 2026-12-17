@@ -362,6 +362,11 @@ wbbridge file get wf-7a2e… --resume --me macB-main …
 # local ledger (works offline); add --remote to also list what is still in flight
 wbbridge file ls
 wbbridge file ls --remote
+
+# read-only health check: are the chunks there (sampled); --full also verifies sha256
+# no ack, nothing written to disk, no TTL renewal — a probe never eats someone else's file
+wbbridge file peek wf-7a2e…
+wbbridge file peek wf-7a2e… --full
 ```
 
 | Limit | Value | Why |

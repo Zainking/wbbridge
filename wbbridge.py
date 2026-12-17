@@ -535,7 +535,7 @@ def serve_mcp(args) -> None:
             return ok({
                 "protocolVersion": pv,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "wbbridge", "version": "1.5.0"},
+                "serverInfo": {"name": "wbbridge", "version": "1.5.1"},
                 "instructions": ("与另一台机器的 agent 通话的通道。peer_send 发消息，peer_wait 等回信。\n"
                                  "硬规则：①发起方有等待的责任——由你发起的对话必须发完就 peer_wait，\n"
                                  "等到回信或超时才能结束本轮，不能发完就走；②只有一个身份名属于本会话，\n"
@@ -2519,6 +2519,64 @@ def cli_file(args) -> None:
         _print_ledger()
         return
 
+    # ---------------- peek ----------------
+    # 只读体检：验存在性/分片/可选全量 sha256，但绝不 ack、绝不落盘、不续 TTL。
+    if args.action == "peek":
+        blob_id = args.target.strip()
+        if not FILE_ID_RE.match(blob_id):
+            sys.exit("X blob id 不合法")
+
+        res = br._post("blob_meta", {"id": blob_id, "peek": True})
+        if not res.get("ok"):
+            sys.exit(f"X 不在中转: {res.get('error')}")
+        meta = res.get("meta") or {}
+        size = int(meta.get("size") or 0)
+        chunks = int(meta.get("chunks") or 0)
+        want_sha = str(meta.get("sha256") or "")
+        if chunks < 1 or chunks > 4096:
+            sys.exit(f"X 元信息不可信（size={size} chunks={chunks}）")
+
+        print(f"文件   : {meta.get('name')}   {size} 字节   {chunks} 块")
+        print(f"来源   : {meta.get('from', '?')}")
+        print(f"sha256 : {want_sha or '(未声明)'}")
+
+        probes = sorted({0, chunks // 2, chunks - 1})
+        targets = range(chunks) if args.full else probes
+        h = hashlib.sha256()
+        total = 0
+        missing = 0
+        for idx in targets:
+            r = br._post("blob_get", {"id": blob_id, "idx": idx}, timeout=30.0)
+            if not r.get("ok"):
+                print(f"  X 第 {idx} 块取不到: {r.get('error')}")
+                missing += 1
+                continue
+            try:
+                raw = base64.b64decode(r.get("data") or "")
+            except Exception as e:
+                print(f"  X 第 {idx} 块 base64 损坏: {e}")
+                missing += 1
+                continue
+            if args.full:
+                h.update(raw)
+                total += len(raw)
+            else:
+                print(f"  ok 第 {idx} 块 {len(raw)} 字节")
+
+        if missing:
+            sys.exit(f"X {missing} 块缺失/损坏——中转不完整，让对方重发")
+
+        if args.full:
+            got = h.hexdigest()
+            print(f"  全量 {chunks} 块 / {total} 字节 / sha256 {got[:16]}…")
+            if total != size or (want_sha and got != want_sha):
+                sys.exit(f"X 校验失败：声明 {want_sha[:16]}… / {size} 字节")
+            print("  ok 全量与声明一致")
+
+        print()
+        print("未消费：没发 ack、没落盘、没续 TTL，中转原样保留，对端仍可取。")
+        return
+
     # ---------------- rm ----------------
     if args.action == "rm":
         blob_id = args.target.strip()
@@ -2582,16 +2640,18 @@ def main() -> None:
                    help="发完后等回信的秒数（发起方应当用）")
     s.set_defaults(func=cli_send)
 
-    fl = sub.add_parser("file", help="传文件：落盘在本机，中转只做在途（put / get / ls / rm）")
-    fl.add_argument("action", choices=["put", "get", "ls", "rm", "split", "merge"])
+    fl = sub.add_parser("file", help="传文件：落盘在本机，中转只做在途（put / get / peek / ls / rm）")
+    fl.add_argument("action", choices=["put", "get", "peek", "ls", "rm", "split", "merge"])
     fl.add_argument("target", nargs="?", default="",
-                    help="put: 本地文件路径；get/rm: blob id；ls: 留空")
+                    help="put: 本地文件路径；get/peek/rm: blob id；ls: 留空")
     fl.add_argument("--to", default="", help="put 时的收件 peer（默认 * 广播）")
     fl.add_argument("--out", default="", help="get 落盘目录，默认 ~/.wbbridge/inbox")
     fl.add_argument("--resume", action="store_true", help="get 断点续传（复用 .part）")
     fl.add_argument("--keep-remote", dest="keep_remote", action="store_true",
                     help="get 收妥后不腾空中转（默认立刻腾空）")
     fl.add_argument("--remote", action="store_true", help="ls 时同时列出中转在途清单")
+    fl.add_argument("--full", action="store_true",
+                    help="peek 时全量校验 sha256（只读：不落盘、不 ack、不续 TTL）")
     fl.add_argument("--rm", action="store_true", help="（已废弃，默认就会腾空）")
     fl.add_argument("--keep", action="store_true", help="（已废弃）")
     fl.add_argument("--me", default="")

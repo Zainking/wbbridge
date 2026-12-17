@@ -343,7 +343,7 @@ export class Room {
         }
         const meta = await this.state.storage.get(`b:${id}`);
         if (!meta) return json({ ok: false, error: 'no such blob（可能已被取走或过期）' }, 404);
-        if (cur) { cur.ts = Date.now(); await this.saveBlobs(); }   // 有人来取就续命
+        if (cur && !body.peek) { cur.ts = Date.now(); await this.saveBlobs(); }   // 有人来取就续命；peek 是只读体检，不续命
         return json({ ok: true, meta });
       }
 

@@ -1,5 +1,19 @@
 # 变更记录
 
+## v1.5.1 — 只读体检 `file peek`
+
+v1.5.0 的 `file get` 是**消费行为**：取完就 ack 腾空。用它做通道体检会把对方要取的文件吃掉
+（真实事故：seq=30/31 两个 blob 被本机 selftest 取走，另一台后来 404 并误判为 worker 故障）。
+所以补一个不消费的读法。
+
+- `wbbridge file peek <id>`：读元信息 + 抽样 3 块（首/中/尾）验证存在与 base64 可解。
+- `wbbridge file peek <id> --full`：全量拉取并流式计算 sha256 与声明比对，**但不落盘**。
+- 两者都**不发 ack、不写本地、不续 TTL**——`blob_meta` 新增 `"peek": true` 语义：
+  普通读会刷新 `ts`（有人来取就续命），peek 读不刷新。
+
+实测（隔离 peer，避免被对端取走）：age 14s → 抽样 peek → 22s → `--full` → 33s，
+全程在途未清、age 单调增长（TTL 未续），`--full` sha256 与声明一致。
+
 ## v1.5.0 — 文件落本机，中转只做在途
 
 起因：DO storage 被当成文件存储用，而免费版**单对象只有 1 GB**（账号 5 GB），base64 膨胀
